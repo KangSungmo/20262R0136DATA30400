@@ -2,13 +2,15 @@
 # Reranker experiments A0 / A1 / A3 (design doc "아이디어 1"). Run AFTER run_all.sh has finished on the same
 # instance (needs bm25_topk.npz, dense_val.npz, dense_full.npz, dense_val_model/, val_cross.npz, test_cross.npz).
 #   STEP=a0 bash v2/run_attn.sh    # CPU only, ~5 min: funnel recall@k of the fused ranking + union files
-#   STEP=a1 bash v2/run_attn.sh    # GPU: cross-encoder on top-100 instead of top-50 (reuses the top-50 scores)
+#   STEP=a1 bash v2/run_attn.sh    # GPU: cross-encoder on val top-100 instead of top-50 (reuses the top-50 scores)
+#   STEP=dense bash v2/run_attn.sh # GPU ~1.2 h: re-train dense_val with weight saving (old runs saved only embeddings)
 #   STEP=a3 bash v2/run_attn.sh    # GPU: token features + attention reranker (5-fold on val) + cross on its top-50
 # Every step skips files that already exist, so it can be re-run after a stop. Never run two GPU jobs at once.
 set -euo pipefail
 cd "$(dirname "$0")"
-O=../v2_outputs
+O=${OUT_DIR:-../v2_outputs}
 STEP=${STEP:-a0}
+MODEL_DIR=${MODEL_DIR:-$O/dense_val_model}   # dense model for token features (must not have seen the val queries)
 TAG=${TAG:-a3}
 P=$O/fuse_params_attn_stage1.json   # separate params file: never touches the main run's json
 
@@ -21,17 +23,21 @@ if [ "$STEP" = a0 ]; then
 fi
 
 if [ "$STEP" = a1 ]; then
+  # val only (2k x 50 new pairs, ~25 min). Test top-100 would be ~1M new pairs (~3 h): only if A1 wins.
+  # The test file is the main top-50 one; in val mode it only enters the inverted-softmax normalisation.
   [ -f $O/val_cross_top100.npz ]  || python cross_rerank.py --cands $O/val_cands_top100.npz  --topn 100 \
     --reuse $O/val_cross.npz  --out $O/val_cross_top100.npz
-  [ -f $O/test_cross_top100.npz ] || python cross_rerank.py --cands $O/test_cands_top100.npz --topn 100 \
-    --reuse $O/test_cross.npz --out $O/test_cross_top100.npz
-  python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_top100.npz $O/test_cross_top100.npz \
+  python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_top100.npz $O/test_cross.npz \
     --params $O/fuse_params_final_top100.json | tee $O/a1.log
   python -c "import json;print('A1 final val R@10: top-50 cross (main)', json.load(open('$O/fuse_params_final.json'))['val_recall10'], '| top-100 cross', json.load(open('$O/fuse_params_final_top100.json'))['val_recall10'])"
 fi
 
+if [ "$STEP" = dense ]; then
+  [ -d $O/dense_val_w_model ] || python dense_train.py --mode val --tag val_w
+fi
+
 if [ "$STEP" = a3 ]; then
-  [ -f $O/attn_feats/meta.json ] || python attn_features.py --model_dir $O/dense_val_model \
+  [ -f $O/attn_feats/meta.json ] || python attn_features.py --model_dir $MODEL_DIR \
     --union $O/union_val.npz $O/union_test.npz --out_dir $O/attn_feats
   python attn_rerank.py --val_union $O/union_val.npz --test_union $O/union_test.npz --feats $O/attn_feats \
     --tag $TAG | tee -a $O/a3_$TAG.log
