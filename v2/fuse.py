@@ -36,6 +36,10 @@ p.add_argument('--w_rev_dense', type=float, default=0.0, help='dense review<->tr
 p.add_argument('--w_time', type=float, default=0.3, help='median review-date proximity weight')
 p.add_argument('--w_near', type=float, default=0.3, help='nearest review-date proximity weight')
 p.add_argument('--cross', nargs='*', default=[], help='cross-encoder score npz files from cross_rerank.py')
+p.add_argument('--cands_tag', default='', help='suffix for saved candidate files, e.g. _top100 -> val_cands_top100.npz')
+p.add_argument('--save_union', default='',
+               help='write the whole candidate union + final fused score (input of attn_rerank.py)')
+p.add_argument('--funnel', type=int, default=1, help='val: print gold recall@k of the fused ranking (experiment A0)')
 args = p.parse_args()
 
 cat, train, test = load_all()
@@ -247,6 +251,18 @@ if args.mode == 'val':
                 best = (rc, dict(best[1], a=a, t=t))
     print('raw fused (no inv-softmax)', round(recall(F_), 4))
     print('BEST', best)
+    if args.funnel:
+        # A0: where is the gold item in the final fused ranking? (headroom for a pre-cross reranker)
+        sc = np.where(valid, inv_softmax(F_, best[1]['a'], best[1]['t']), -np.inf)[:n_eval]
+        gs = np.array([sc[r][C[r] == g].max() if (C[r] == g).any() else -np.inf for r, g in enumerate(gold)])
+        rank = (sc > gs[:, None]).sum(1)  # 0-based rank of gold; inf score never counts
+        inu = np.isfinite(gs)
+        ks = [1, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 400]
+        print('FUNNEL fused+invs recall@k:', {k: round(float(np.mean(inu & (rank < k))), 4) for k in ks},
+              'union', round(float(inu.mean()), 4))
+        json.dump(dict(ks=ks, recall=[float(np.mean(inu & (rank < k))) for k in ks], union=float(inu.mean()),
+                       gold_rank=np.where(inu, rank, -1).tolist()),
+                  open(os.path.join(OUT_DIR, 'funnel_val%s.json' % args.cands_tag), 'w'))
     if known_feats:
         USE_KNOWN[0] = True
         print('val with known-review features (cost on queries whose product has no train reviews):',
@@ -256,10 +272,17 @@ if args.mode == 'val':
         P_ = best[1]
         sc = inv_softmax(fused(P_['w']), P_['a'], P_['t'])
         o = np.argsort(-sc, 1)[:n_eval, :args.save_cands]
-        np.savez(os.path.join(OUT_DIR, 'val_cands.npz'), split=np.array(['train'] * n_eval),
+        np.savez(os.path.join(OUT_DIR, 'val_cands%s.npz' % args.cands_tag), split=np.array(['train'] * n_eval),
                  qidx=np.array(val_rows), cands=np.take_along_axis(Cs[:n_eval], o, 1))
         print('val candidate recall@%d' % args.save_cands,
               float(np.mean([g in row for g, row in zip(gold, np.take_along_axis(Cs[:n_eval], o, 1))])))
+    if args.save_union:
+        P_ = best[1]
+        sc = inv_softmax(fused(P_['w']), P_['a'], P_['t'])[:n_eval]
+        np.savez(args.save_union, split=np.array(['train'] * n_eval), qidx=np.array(val_rows),
+                 cands=Cs[:n_eval].astype(np.int32), valid=valid[:n_eval],
+                 base=np.where(valid[:n_eval], sc, 0).astype(np.float32), gold=gold.astype(np.int32))
+        print('saved union', args.save_union, Cs[:n_eval].shape)
     json.dump(dict(best[1], names=names, val_recall10=best[0]), open(args.params, 'w'), indent=1)
 else:
     P = json.load(open(args.params))
@@ -276,8 +299,13 @@ else:
     save_manifest(os.path.basename(out).replace('.csv', ''), args, params=P)
     if args.save_cands:
         o = np.argsort(-np.where(valid, final, -np.inf), 1)[:, :args.save_cands]
-        np.savez(os.path.join(OUT_DIR, 'test_cands.npz'), split=np.array(['test'] * nq),
+        np.savez(os.path.join(OUT_DIR, 'test_cands%s.npz' % args.cands_tag), split=np.array(['test'] * nq),
                  qidx=np.array([i for (s, i) in src]), cands=np.take_along_axis(Cs, o, 1))
+    if args.save_union:
+        np.savez(args.save_union, split=np.array(['test'] * nq), qidx=np.array([i for (s, i) in src]),
+                 cands=Cs.astype(np.int32), valid=valid,
+                 base=np.where(valid, final, 0).astype(np.float32), gold=np.full(nq, -1, np.int32))
+        print('saved union', args.save_union, Cs.shape)
     if args.pseudo_out:
         # confident pairs: query's top-1 is also the item's best query, with a clear margin
         sc = np.where(valid, final, -np.inf)

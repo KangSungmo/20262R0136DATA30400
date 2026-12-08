@@ -19,6 +19,7 @@ p.add_argument('--bs', type=int, default=32)
 p.add_argument('--max_len', type=int, default=1024)
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
 p.add_argument('--out', default='')
+p.add_argument('--reuse', default='', help='earlier *_cross.npz: pairs already scored there are copied, not recomputed')
 args = p.parse_args()
 set_seed(42)
 dev = 'cuda'
@@ -67,11 +68,25 @@ model.to(dev).eval()
 z = np.load(args.cands)
 splits, qidx, cands = z['split'], z['qidx'], z['cands'][:, :args.topn]
 rev = lambda s, i: f' {tok.sep_token} '.join(r['text'].strip() for r in (train if s == 'train' else test)[i]['reviews'])
-pairs = [(r, k) for r in range(len(qidx)) for k in range(cands.shape[1])]
+scores = np.zeros(cands.shape, np.float32)
+known = {}
+if args.reuse:  # e.g. top-100 run reusing the top-50 scores: only ranks 51-100 are new work
+    zr = np.load(args.reuse)
+    for sp, qi, cr, sr in zip(zr['split'], zr['qidx'], zr['cands'], zr['scores']):
+        known[(str(sp), int(qi))] = dict(zip(cr.tolist(), sr.tolist()))
+pairs = []
+for r in range(len(qidx)):
+    kd = known.get((str(splits[r]), int(qidx[r])), {})
+    for k in range(cands.shape[1]):
+        v = kd.get(int(cands[r, k]))
+        if v is None:
+            pairs.append((r, k))
+        else:
+            scores[r, k] = v
+print('pairs to score', len(pairs), 'reused', cands.size - len(pairs))
 # length bucketing: sort pairs by rough char length to minimise padding
 lens = np.array([len(rev(splits[r], qidx[r])) + len(CAT_TEXTS[cands[r, k]]) for r, k in pairs])
 order = np.argsort(lens)
-scores = np.zeros(cands.shape, np.float32)
 t0 = time.time()
 with torch.no_grad():
     for b in range(0, len(order), args.bs):

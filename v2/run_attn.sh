@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Reranker experiments A0 / A1 / A3 (design doc "아이디어 1"). Run AFTER run_all.sh has finished on the same
+# instance (needs bm25_topk.npz, dense_val.npz, dense_full.npz, dense_val_model/, val_cross.npz, test_cross.npz).
+#   STEP=a0 bash v2/run_attn.sh    # CPU only, ~5 min: funnel recall@k of the fused ranking + union files
+#   STEP=a1 bash v2/run_attn.sh    # GPU: cross-encoder on top-100 instead of top-50 (reuses the top-50 scores)
+#   STEP=a3 bash v2/run_attn.sh    # GPU: token features + attention reranker (5-fold on val) + cross on its top-50
+# Every step skips files that already exist, so it can be re-run after a stop. Never run two GPU jobs at once.
+set -euo pipefail
+cd "$(dirname "$0")"
+O=../v2_outputs
+STEP=${STEP:-a0}
+TAG=${TAG:-a3}
+P=$O/fuse_params_attn_stage1.json   # separate params file: never touches the main run's json
+
+if [ "$STEP" = a0 ]; then
+  python fuse.py --mode val --dense $O/dense_val.npz --params $P --save_union $O/union_val.npz --save_cands 100 \
+    --cands_tag _top100 | tee $O/a0_funnel.log
+  python fuse.py --mode test --dense $O/dense_full.npz --params $P --out $O/submission_stage1_attncheck.csv \
+    --save_union $O/union_test.npz --save_cands 100 --cands_tag _top100
+  grep FUNNEL $O/a0_funnel.log
+fi
+
+if [ "$STEP" = a1 ]; then
+  [ -f $O/val_cross_top100.npz ]  || python cross_rerank.py --cands $O/val_cands_top100.npz  --topn 100 \
+    --reuse $O/val_cross.npz  --out $O/val_cross_top100.npz
+  [ -f $O/test_cross_top100.npz ] || python cross_rerank.py --cands $O/test_cands_top100.npz --topn 100 \
+    --reuse $O/test_cross.npz --out $O/test_cross_top100.npz
+  python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_top100.npz $O/test_cross_top100.npz \
+    --params $O/fuse_params_final_top100.json | tee $O/a1.log
+  echo "top-50 cross (main run):"; python -c "import json;print(json.load(open('$O/fuse_params_final.json'))['val_recall10'])"
+  echo "top-100 cross (A1):";      python -c "import json;print(json.load(open('$O/fuse_params_final_top100.json'))['val_recall10'])"
+fi
+
+if [ "$STEP" = a3 ]; then
+  [ -f $O/attn_feats/meta.json ] || python attn_features.py --model_dir $O/dense_val_model \
+    --union $O/union_val.npz $O/union_test.npz --out_dir $O/attn_feats
+  python attn_rerank.py --val_union $O/union_val.npz --test_union $O/union_test.npz --feats $O/attn_feats \
+    --tag $TAG | tee -a $O/a3_$TAG.log
+  # end-to-end on val: cross on the reranker's top-50 (pairs already scored in A1/top-50 are reused)
+  REUSE=$O/val_cross.npz; [ -f $O/val_cross_top100.npz ] && REUSE=$O/val_cross_top100.npz
+  [ -f $O/val_cross_attn_$TAG.npz ] || python cross_rerank.py --cands $O/val_cands_attn_$TAG.npz --topn 50 \
+    --reuse $REUSE --out $O/val_cross_attn_$TAG.npz
+  # test cross = the main run's top-50 file, so the only difference from fuse_params_final.json is the val top-50
+  python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_attn_$TAG.npz $O/test_cross.npz \
+    --params $O/fuse_params_final_attn_$TAG.json | tee $O/a3_${TAG}_final.log
+  echo "final val R@10 with attention reranker:"
+  python -c "import json;print(json.load(open('$O/fuse_params_final_attn_$TAG.json'))['val_recall10'])"
+fi

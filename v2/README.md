@@ -27,3 +27,17 @@ Why the two post-processing steps matter (validation, 2k held-out queries, BM25 
 
 Run everything (SageMaker L4): `bash v2/run_all.sh`. Outputs land in `v2_outputs/`.
 Seeds are fixed in `common.set_seed(42)`.
+
+## Reranker experiments (design doc "아이디어 1": Alex's attention reranker)
+
+`run_attn.sh` runs after `run_all.sh` on the same instance; nothing in the main pipeline changes.
+
+| step | what | GPU |
+|---|---|---|
+| `STEP=a0` | fused-ranking funnel recall@{10..400} (`FUNNEL` line), union files for the reranker, top-100 candidate files | none |
+| `STEP=a1` | control: cross-encoder on top-100 instead of top-50 (ranks 1-50 reuse `*_cross.npz`) | cross ×1 |
+| `STEP=a3` | `attn_features.py` (dense_val model tokens, PCA-128) + `attn_rerank.py` (AttentionScorer as a residual on the fused score, listwise CE, 5-fold on the 2k val) + cross on its top-50 | features ~10 min, scorer tens of min |
+
+The reranker trains only on val queries (the dense model saw the 18k split-train queries, so their
+candidates are too easy); test is scored by the mean of the 5 fold models. Weights, AdamW state and
+RNG are saved per fold and epoch in `v2_outputs/attn_<tag>/`, and a stopped run resumes.
