@@ -6,6 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 pip install -q bm25s PyStemmer "transformers>=4.48" scipy
 O=../v2_outputs
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 MODEL=${MODEL:-answerdotai/ModernBERT-base}
 CROSS_CKPT=${CROSS_CKPT:-}          # path to ModernBERT cross epoch_02.pt (auto-detected if empty)
 TOPN=${TOPN:-50}                    # candidates per query sent to the cross-encoder

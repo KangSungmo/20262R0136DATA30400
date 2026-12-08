@@ -30,7 +30,7 @@ p.add_argument('--hard_to', type=int, default=60)
 p.add_argument('--pseudo', default='', help='npz with test_q, item arrays of pseudo pairs (full mode)')
 p.add_argument('--tag', default='')
 p.add_argument('--limit', type=int, default=0, help='debug: use only N training queries')
-p.add_argument('--grad_ckpt', action='store_true')
+p.add_argument('--no_grad_ckpt', action='store_true', help='disable gradient checkpointing (needs >24GB at bs 32)')
 args = p.parse_args()
 set_seed(42)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -63,8 +63,8 @@ cfg = AutoConfig.from_pretrained(args.model)
 if hasattr(cfg, 'reference_compile'):
     cfg.reference_compile = False  # no torch.compile on SageMaker (same as the ModernBERT cross notebook)
 model = AutoModel.from_pretrained(args.model, config=cfg).to(dev)
-if args.grad_ckpt:
-    model.gradient_checkpointing_enable()
+if not args.no_grad_ckpt:
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
 doc_texts = ['product: ' + doc_text_dense(c) for c in cat]
 SEP = tok.sep_token or ' | '
 
