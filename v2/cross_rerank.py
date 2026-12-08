@@ -91,13 +91,12 @@ pairs = []
 for r in range(len(qidx)):
     kd = known.get((str(splits[r]), int(qidx[r])), {})
     for k in range(cands.shape[1]):
-        if done_m[r, k]:
-            continue
         v = kd.get(int(cands[r, k]))
         if v is None:
             pairs.append((r, k))
         else:
             scores[r, k] = v
+            done_m[r, k] = True
 print('pairs to score', len(pairs), 'reused', cands.size - len(pairs))
 # length bucketing: sort pairs by rough char length to minimise padding
 lens = np.array([len(rev(splits[r], qidx[r])) + len(CAT_TEXTS[cands[r, k]]) for r, k in pairs])
@@ -106,6 +105,9 @@ if args.shard:
     sk, sn = map(int, args.shard.split('/'))
     order = order[sk::sn]
     print('shard', args.shard, 'pairs', len(order))
+# resume: drop pairs finished before the stop (after sharding, so the k/n split stays the same)
+order = np.array([j for j in order if not done_m[pairs[j]]], dtype=np.int64)
+print('pairs left in this run', len(order))
 t0 = time.time()
 with torch.no_grad():
     for b in range(0, len(order), args.bs):
