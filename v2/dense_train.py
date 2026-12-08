@@ -1,0 +1,154 @@
+"""Stage 1b: fine-tune a bi-encoder (dense retriever) and save embeddings.
+
+Query  = five reviews, each given a fair share of the token budget, joined by [SEP].
+Doc    = title | store | features | description.
+Loss   = InfoNCE (query -> in-batch docs + BM25 hard negatives)
+         + reverse InfoNCE (doc -> in-batch queries).  The reverse term matches the
+         "one product <-> one query" structure that the inverted-softmax step exploits.
+
+--mode val : train on the 18k split-train queries (for model selection on the 2k val)
+--mode full: train on all 20k train queries (+ optional pseudo pairs) for the submission
+Outputs: dense_<tag>.npz with doc_emb (50k x d), train_emb, test_emb (fp16).
+"""
+import argparse, math, os, random, time
+import numpy as np, torch, torch.nn.functional as F
+from transformers import AutoModel, AutoTokenizer
+from common import load_all, load_split, review_texts, doc_text_dense, OUT_DIR, set_seed
+
+p = argparse.ArgumentParser()
+p.add_argument('--mode', default='val', choices=['val', 'full'])
+p.add_argument('--model', default='answerdotai/ModernBERT-base')
+p.add_argument('--epochs', type=int, default=3)
+p.add_argument('--bs', type=int, default=32)
+p.add_argument('--lr', type=float, default=3e-5)
+p.add_argument('--qlen', type=int, default=512)
+p.add_argument('--dlen', type=int, default=256)
+p.add_argument('--temp', type=float, default=0.05)
+p.add_argument('--hard_negs', type=int, default=1, help='BM25 hard negatives per query')
+p.add_argument('--hard_from', type=int, default=3, help='sample hard negs from BM25 ranks [hard_from, hard_to)')
+p.add_argument('--hard_to', type=int, default=60)
+p.add_argument('--pseudo', default='', help='npz with test_q, item arrays of pseudo pairs (full mode)')
+p.add_argument('--tag', default='')
+p.add_argument('--limit', type=int, default=0, help='debug: use only N training queries')
+p.add_argument('--grad_ckpt', action='store_true')
+args = p.parse_args()
+set_seed(42)
+dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+amp_dtype = torch.bfloat16 if (dev == 'cuda' and torch.cuda.is_bf16_supported()) else torch.float32
+tag = args.tag or f'{args.mode}'
+
+cat, train, test = load_all()
+item_index = {c['item_id']: i for i, c in enumerate(cat)}
+tr_ids, va_ids = load_split()
+_bm = np.load(os.path.join(OUT_DIR, 'bm25_topk.npz'))
+bm = {k: _bm[k] for k in _bm.files}  # materialize once (NpzFile reloads on every access)
+
+# ---------- training pairs ----------
+pairs = []  # (list_of_reviews, gold_item_idx, bm25_ranked_idx)
+for qi, q in enumerate(train):
+    if args.mode == 'val' and q['query_id'] not in tr_ids:
+        continue
+    pairs.append((review_texts(q), item_index[q['item_id']], bm['train_idx'][qi]))
+if args.pseudo:
+    ps = np.load(args.pseudo)
+    for tq, it in zip(ps['test_q'], ps['item']):
+        pairs.append((review_texts(test[tq]), int(it), bm['test_idx'][tq]))
+    print('pseudo pairs added:', len(ps['item']))
+if args.limit:
+    pairs = pairs[:args.limit]
+print('training pairs:', len(pairs), 'device', dev, amp_dtype)
+
+tok = AutoTokenizer.from_pretrained(args.model)
+extra = {'reference_compile': False} if 'modernbert' in args.model.lower() else {}
+model = AutoModel.from_pretrained(args.model, **extra).to(dev)
+if args.grad_ckpt:
+    model.gradient_checkpointing_enable()
+doc_texts = ['product: ' + doc_text_dense(c) for c in cat]
+SEP = tok.sep_token or ' | '
+
+
+def build_query(revs, shuffle=False):
+    """Fair token budget: short reviews keep everything, the rest is split among long ones."""
+    revs = list(revs)
+    if shuffle:
+        random.shuffle(revs)
+    ids = [tok(r, add_special_tokens=False)['input_ids'] for r in revs]
+    budget = args.qlen - 2 - len(ids) - 2
+    lens = [len(x) for x in ids]
+    alloc = [0] * len(ids)
+    remaining, order = budget, sorted(range(len(ids)), key=lambda i: lens[i])
+    for k, i in enumerate(order):
+        share = remaining // (len(ids) - k)
+        alloc[i] = min(lens[i], share)
+        remaining -= alloc[i]
+    return ('query: ' + f' {SEP} '.join(tok.decode(x[:a]) for x, a in zip(ids, alloc)))
+
+
+def encode(texts, maxlen, train_mode=False):
+    b = tok(texts, padding=True, truncation=True, max_length=maxlen, return_tensors='pt').to(dev)
+    with torch.autocast(device_type='cuda' if dev == 'cuda' else 'cpu', dtype=amp_dtype, enabled=amp_dtype != torch.float32):
+        h = model(**b).last_hidden_state
+    m = b['attention_mask'].unsqueeze(-1).to(h.dtype)
+    e = (h * m).sum(1) / m.sum(1).clamp(min=1)
+    return F.normalize(e.float(), dim=-1)
+
+
+# ---------- train ----------
+opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+steps = args.epochs * math.ceil(len(pairs) / args.bs)
+sched = torch.optim.lr_scheduler.LambdaLR(
+    opt, lambda s: min(1.0, s / max(1, int(0.06 * steps))) * max(0.0, (steps - s) / max(1, steps - int(0.06 * steps))))
+step = 0
+for ep in range(args.epochs):
+    model.train()
+    order = np.random.permutation(len(pairs))
+    t0, run = time.time(), 0.0
+    for bi in range(0, len(order), args.bs):
+        batch = [pairs[i] for i in order[bi:bi + args.bs]]
+        golds = [g for _, g, _ in batch]
+        gold_set = set(golds)
+        docs = list(golds)
+        for _, g, ranked in batch:
+            cand = [int(x) for x in ranked[args.hard_from:args.hard_to] if int(x) not in gold_set]
+            docs += random.sample(cand, min(args.hard_negs, len(cand)))
+        qe = encode([build_query(r, shuffle=True) for r, _, _ in batch], args.qlen)
+        de = encode([doc_texts[d] for d in docs], args.dlen)
+        logits = qe @ de.T / args.temp
+        # mask duplicate docs that equal the gold of another query (same item twice)
+        docs_t = torch.tensor(docs, device=dev)
+        gold_t = torch.tensor(golds, device=dev)
+        same = (docs_t[None, :] == gold_t[:, None])
+        same[torch.arange(len(batch)), torch.arange(len(batch))] = False
+        logits = logits.masked_fill(same, -1e4)
+        target = torch.arange(len(batch), device=dev)
+        loss = F.cross_entropy(logits, target) + F.cross_entropy(logits[:, :len(batch)].T, target)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step(); sched.step(); step += 1
+        run = 0.98 * run + 0.02 * loss.item() if step > 1 else loss.item()
+        if step % 50 == 0:
+            print(f'ep {ep} step {step}/{steps} loss {run:.4f} {time.time() - t0:.0f}s', flush=True)
+
+# ---------- encode ----------
+model.eval()
+
+
+@torch.no_grad()
+def encode_all(texts, maxlen, bs=128):
+    out = []
+    order = np.argsort([len(t) for t in texts])  # length bucketing for speed
+    for i in range(0, len(texts), bs):
+        idx = order[i:i + bs]
+        out.append((idx, encode([texts[j] for j in idx], maxlen).cpu().half().numpy()))
+    E = np.zeros((len(texts), out[0][1].shape[1]), np.float16)
+    for idx, e in out:
+        E[idx] = e
+    return E
+
+
+doc_emb = encode_all(doc_texts, args.dlen)
+tr_emb = encode_all([build_query(review_texts(q)) for q in train], args.qlen, bs=64)
+te_emb = encode_all([build_query(review_texts(q)) for q in test], args.qlen, bs=64)
+np.savez(os.path.join(OUT_DIR, f'dense_{tag}.npz'), doc_emb=doc_emb, train_emb=tr_emb, test_emb=te_emb)
+print('saved', os.path.join(OUT_DIR, f'dense_{tag}.npz'))

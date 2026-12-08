@@ -1,0 +1,212 @@
+"""Stage 2: candidate union, score fusion, train-item exclusion, inverted softmax.
+
+Two facts about the data drive this stage:
+ 1. The 20k train products are all distinct and the catalog has 50k items, so a test
+    query's product is (almost surely) not one of the train products -> drop them.
+ 2. Test queries are about distinct products too. If many queries like the same item,
+    it is probably a generic "hub" item; if one query likes it far more than all
+    others, it probably belongs to that query. Inverted softmax (one Sinkhorn column
+    step) turns this into a score correction:
+        s'(q,i) = z(q,i) - a * t * log sum_{q'} exp(z(q',i)/t)
+    computed jointly over all evaluated queries (val + test, or test).
+
+--mode val : evaluate on the 2k val split (pool excludes the 18k split-train products,
+             normalization runs over val + test queries) and grid-search weights.
+--mode test: write the Kaggle CSV with the chosen weights.
+"""
+import argparse, csv, json, os
+import numpy as np
+from common import load_all, load_split, OUT_DIR
+
+p = argparse.ArgumentParser()
+p.add_argument('--mode', default='val', choices=['val', 'test'])
+p.add_argument('--dense', nargs='*', default=[], help='dense npz files (same tag order in val/test)')
+p.add_argument('--bm25_k', type=int, default=200)
+p.add_argument('--dense_k', type=int, default=200)
+p.add_argument('--params', default=os.path.join(OUT_DIR, 'fuse_params.json'))
+p.add_argument('--out', default='')
+p.add_argument('--save_cands', type=int, default=0, help='save top-N fused candidates for reranking')
+p.add_argument('--pseudo_out', default='', help='write confident test pairs (test mode)')
+p.add_argument('--cross', nargs='*', default=[], help='cross-encoder score npz files from cross_rerank.py')
+args = p.parse_args()
+
+cat, train, test = load_all()
+N = len(cat)
+ids = [c['item_id'] for c in cat]
+item_index = {c: i for i, c in enumerate(ids)}
+tr_ids, va_ids = load_split()
+_bm = np.load(os.path.join(OUT_DIR, 'bm25_topk.npz'))
+bm = {k: _bm[k] for k in _bm.files}
+dense = [{k: v for k, v in np.load(f).items()} for f in args.dense]
+
+banned = np.zeros(N, bool)
+if args.mode == 'val':
+    val_rows = [i for i, q in enumerate(train) if q['query_id'] in va_ids]
+    for q in train:
+        if q['query_id'] in tr_ids:
+            banned[item_index[q['item_id']]] = True
+    gold = np.array([item_index[train[i]['item_id']] for i in val_rows])
+    # rows: ('train', i) for val, then ('test', j)
+    src = [('train', i) for i in val_rows] + [('test', j) for j in range(len(test))]
+    n_eval = len(val_rows)
+else:
+    for q in train:
+        banned[item_index[q['item_id']]] = True
+    src = [('test', j) for j in range(len(test))]
+    n_eval = 0
+allowed = np.where(~banned)[0]
+print('queries', len(src), 'allowed items', len(allowed))
+
+
+def qemb(d, s, i):
+    return d['train_emb' if s == 'train' else 'test_emb'][i]
+
+
+# ---- candidates per query (union of BM25 and each dense top-k) ----
+nq = len(src)
+cand = [None] * nq
+for r, (s, i) in enumerate(src):
+    b = bm[s + '_idx'][i]
+    cand[r] = list(b[~banned[b]][:args.bm25_k])
+dense_full = []  # per dense model: score matrix over allowed items, chunked top-k
+for d in dense:
+    D = d['doc_emb'][allowed].astype(np.float32)
+    Qall = np.stack([qemb(d, s, i) for s, i in src]).astype(np.float32)
+    for st in range(0, nq, 2048):
+        S = Qall[st:st + 2048] @ D.T
+        top = np.argpartition(-S, args.dense_k, axis=1)[:, :args.dense_k]
+        for k, r in enumerate(range(st, min(st + 2048, nq))):
+            cand[r].extend(allowed[top[k]].tolist())
+    dense_full.append((Qall, d['doc_emb'].astype(np.float32)))
+L = max(len(set(c)) for c in cand)
+C = np.full((nq, L), -1, np.int64)
+for r in range(nq):
+    u = list(dict.fromkeys(cand[r]))
+    C[r, :len(u)] = u
+valid = C >= 0
+Cs = np.where(valid, C, 0)
+print('candidate width', L)
+
+# ---- feature scores on candidates ----
+def zscore(X):
+    m = np.where(valid, X, 0).sum(1, keepdims=True) / valid.sum(1, keepdims=True)
+    v = np.where(valid, (X - m) ** 2, 0).sum(1, keepdims=True) / valid.sum(1, keepdims=True)
+    return np.where(valid, (X - m) / np.sqrt(v + 1e-9), 0)
+
+
+bm_s = np.zeros((nq, L), np.float32)
+for r, (s, i) in enumerate(src):
+    lookup = dict(zip(bm[s + '_idx'][i].tolist(), bm[s + '_score'][i].tolist()))
+    floor = float(bm[s + '_score'][i][-1])
+    bm_s[r] = [lookup.get(int(c), floor) for c in Cs[r]]
+feats = [zscore(np.log1p(bm_s))]
+for Qall, Dall in dense_full:
+    ds = np.zeros((nq, L), np.float32)
+    for st in range(0, nq, 512):
+        ds[st:st + 512] = np.einsum('qd,qkd->qk', Qall[st:st + 512], Dall[Cs[st:st + 512]])
+    feats.append(zscore(ds))
+names = ['bm25'] + [os.path.basename(f) for f in args.dense]
+# cross-encoder scores exist only for the reranked top-N; other candidates get the row minimum
+# and are pushed to the bottom (the reranked set already contains the strongest candidates).
+cross_rows = {}
+for f in args.cross:
+    z = np.load(f)
+    for sp, qi, cands_row, sc_row in zip(z['split'], z['qidx'], z['cands'], z['scores']):
+        cross_rows.setdefault((str(sp), int(qi)), {}).update(zip(cands_row.tolist(), sc_row.tolist()))
+if cross_rows:
+    cr = np.zeros((nq, L), np.float32)
+    has = np.zeros((nq, L), bool)
+    for r, key in enumerate(src):
+        d = cross_rows.get((key[0], int(key[1])), {})
+        if d:
+            row = [d.get(int(c)) for c in Cs[r]]
+            lo = min(d.values()) - 1.0
+            cr[r] = [lo if v is None else v for v in row]
+            has[r] = [v is not None for v in row]
+    print('cross coverage of rows', np.mean([bool(cross_rows.get((k[0], int(k[1])))) for k in src]))
+    feats.append(zscore(cr))
+    names.append('cross')
+
+
+def inv_softmax(Z, a, t):
+    X = np.where(valid, Z / t, -np.inf)
+    E = np.exp(X - X[valid].max())
+    cs = np.bincount(Cs[valid], weights=E[valid], minlength=N)
+    return np.where(valid, Z - a * t * np.log(cs[Cs] + 1e-30), -np.inf)
+
+
+def top10(score):
+    score = np.where(valid, score, -np.inf)
+    o = np.argsort(-score, 1)[:, :10]
+    return np.take_along_axis(Cs, o, 1)
+
+
+def recall(score):
+    t = top10(score)[:n_eval]
+    return float(np.mean([g in row for g, row in zip(gold, t)]))
+
+
+def fused(w):
+    return zscore(sum(wi * f for wi, f in zip(w, feats)))
+
+
+if args.mode == 'val':
+    print('candidate recall (gold in union):', float(np.mean([g in C[r] for r, g in enumerate(gold)])))
+    for n, f in zip(names, feats):
+        print(f'{n:30s} raw {recall(f):.4f}  inv-softmax {recall(inv_softmax(f, 0.8, 1.0)):.4f}')
+    import itertools
+    steps = np.arange(0, 1.01, 0.1 if len(feats) <= 3 else 0.2)
+    grid_w = [list(w) + [round(1 - sum(w), 2)] for w in itertools.product(steps, repeat=len(feats) - 1)
+              if sum(w) <= 1.0 + 1e-9]
+    # 1) weights with a default inverted-softmax setting, 2) then (a, t) for the best weights
+    best = (0, None)
+    for w in grid_w:
+        rc = recall(inv_softmax(fused(w), 0.8, 1.0))
+        if rc > best[0]:
+            best = (rc, dict(w=[float(x) for x in w], a=0.8, t=1.0))
+    print('weight search', best)
+    F_ = fused(best[1]['w'])
+    for a in [0.4, 0.6, 0.8, 1.0]:
+        for t in [0.3, 0.5, 0.7, 1.0, 1.5, 2.0]:
+            rc = recall(inv_softmax(F_, a, t))
+            if rc > best[0]:
+                best = (rc, dict(best[1], a=a, t=t))
+    print('raw fused (no inv-softmax)', round(recall(F_), 4))
+    print('BEST', best)
+    if args.save_cands:
+        P_ = best[1]
+        sc = inv_softmax(fused(P_['w']), P_['a'], P_['t'])
+        o = np.argsort(-sc, 1)[:n_eval, :args.save_cands]
+        np.savez(os.path.join(OUT_DIR, 'val_cands.npz'), split=np.array(['train'] * n_eval),
+                 qidx=np.array(val_rows), cands=np.take_along_axis(Cs[:n_eval], o, 1))
+        print('val candidate recall@%d' % args.save_cands,
+              float(np.mean([g in row for g, row in zip(gold, np.take_along_axis(Cs[:n_eval], o, 1))])))
+    json.dump(dict(best[1], names=names, val_recall10=best[0]), open(args.params, 'w'), indent=1)
+else:
+    P = json.load(open(args.params))
+    final = inv_softmax(fused(P['w']), P['a'], P['t'])
+    t10 = top10(final)
+    out = args.out or os.path.join(OUT_DIR, 'submission.csv')
+    with open(out, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['query_id'] + [f'item_id_{k}' for k in range(1, 11)])
+        for (s, i), row in zip(src, t10):
+            assert len(set(row.tolist())) == 10
+            w.writerow([test[i]['query_id']] + [ids[k] for k in row])
+    print('wrote', out)
+    if args.save_cands:
+        o = np.argsort(-np.where(valid, final, -np.inf), 1)[:, :args.save_cands]
+        np.savez(os.path.join(OUT_DIR, 'test_cands.npz'), split=np.array(['test'] * nq),
+                 qidx=np.array([i for (s, i) in src]), cands=np.take_along_axis(Cs, o, 1))
+    if args.pseudo_out:
+        # confident pairs: query's top-1 is also the item's best query, with a clear margin
+        sc = np.where(valid, final, -np.inf)
+        o = np.argsort(-sc, 1)
+        top1 = Cs[np.arange(nq), o[:, 0]]
+        v1 = sc[np.arange(nq), o[:, 0]]
+        margin = v1 - sc[np.arange(nq), o[:, 1]]
+        best_q = np.full(N, -np.inf)
+        np.maximum.at(best_q, top1, v1)
+        keep = (v1 >= best_q[top1]) & (margin >= np.quantile(margin, 0.5))
+        np.savez(args.pseudo_out, test_q=np.array([i for (s, i) in src])[keep], item=top1[keep])
+        print('pseudo pairs', keep.sum())
