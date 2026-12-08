@@ -33,6 +33,8 @@ p.add_argument('--limit', type=int, default=0, help='debug: use only N training 
 p.add_argument('--rr_weight', type=float, default=0.0,
                help='review-review contrastive weight (Alex pair-loss idea). 0 = off, identical to the base run')
 p.add_argument('--rr_qlen', type=int, default=256, help='token budget of each review subset in the rr loss')
+p.add_argument('--resume', type=int, default=1,
+               help='1 = if dense_<tag>_state.pt exists, continue from the last finished epoch')
 p.add_argument('--no_grad_ckpt', action='store_true', help='disable gradient checkpointing (needs >24GB at bs 32)')
 args = p.parse_args()
 set_seed(42)
@@ -103,8 +105,19 @@ opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
 steps = args.epochs * math.ceil(len(pairs) / args.bs)
 sched = torch.optim.lr_scheduler.LambdaLR(
     opt, lambda s: min(1.0, s / max(1, int(0.06 * steps))) * max(0.0, (steps - s) / max(1, steps - int(0.06 * steps))))
-step, rr_run = 0, 0.0
-for ep in range(args.epochs):
+step, rr_run, start_ep = 0, 0.0, 0
+# Full training state (weights + AdamW moments + LR schedule + RNG) saved after every epoch,
+# so a crashed/stopped run resumes exactly where it was.
+state_path = os.path.join(OUT_DIR, f'dense_{tag}_state.pt')
+if args.resume and os.path.exists(state_path):
+    st = torch.load(state_path, map_location='cpu', weights_only=False)
+    model.load_state_dict(st['model']); opt.load_state_dict(st['opt']); sched.load_state_dict(st['sched'])
+    step, start_ep = st['step'], st['epoch'] + 1
+    random.setstate(st['py_rng']); np.random.set_state(st['np_rng']); torch.set_rng_state(st['torch_rng'])
+    if dev == 'cuda' and st.get('cuda_rng') is not None:
+        torch.cuda.set_rng_state_all(st['cuda_rng'])
+    print(f'resumed from {state_path}: epoch {st["epoch"]} done, step {step}')
+for ep in range(start_ep, args.epochs):
     model.train()
     order = np.random.permutation(len(pairs))
     t0, run = time.time(), 0.0
@@ -155,6 +168,12 @@ for ep in range(args.epochs):
         run = 0.98 * run + 0.02 * loss.item() if step > 1 else loss.item()
         if step % 50 == 0:
             print(f'ep {ep} step {step}/{steps} loss {run:.4f}' + (f' rr {rr_run:.4f}' if args.rr_weight > 0 else '') + f' {time.time() - t0:.0f}s', flush=True)
+    torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), step=step, epoch=ep,
+                    py_rng=random.getstate(), np_rng=np.random.get_state(), torch_rng=torch.get_rng_state(),
+                    cuda_rng=torch.cuda.get_rng_state_all() if dev == 'cuda' else None,
+                    args=vars(args)), state_path + '.tmp')
+    os.replace(state_path + '.tmp', state_path)
+    print(f'saved training state after epoch {ep}: {state_path}', flush=True)
 
 # ---------- save weights (reproducibility; re-encoding new text later) ----------
 model_dir = os.path.join(OUT_DIR, f'dense_{tag}_model')
