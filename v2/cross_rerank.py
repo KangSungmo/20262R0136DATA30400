@@ -19,6 +19,8 @@ p.add_argument('--bs', type=int, default=32)
 p.add_argument('--max_len', type=int, default=1024)
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
 p.add_argument('--out', default='')
+p.add_argument('--shard', default='', help='k/n: score only every n-th pair (from position k) of the length-sorted list, '
+               'so n machines split the work evenly; merge with cross_merge.py')
 p.add_argument('--reuse', default='', help='earlier *_cross.npz: pairs already scored there are copied, not recomputed')
 args = p.parse_args()
 set_seed(42)
@@ -69,6 +71,17 @@ z = np.load(args.cands)
 splits, qidx, cands = z['split'], z['qidx'], z['cands'][:, :args.topn]
 rev = lambda s, i: f' {tok.sep_token} '.join(r['text'].strip() for r in (train if s == 'train' else test)[i]['reviews'])
 scores = np.zeros(cands.shape, np.float32)
+out = args.out or args.cands.replace('_cands.npz', '_cross.npz')
+if args.shard:
+    out = out.replace('.npz', '') + '_shard%sof%s.npz' % tuple(args.shard.split('/'))
+# partial results are checkpointed every few minutes, so a stopped instance resumes instead of starting over
+partial = out.replace('.npz', '') + '.partial.npz'
+done_m = np.zeros(cands.shape, bool)
+if os.path.exists(partial):
+    zp = np.load(partial)
+    if zp['cands'].shape == cands.shape and (zp['cands'] == cands).all():
+        done_m, scores = zp['done'].copy(), zp['scores'].copy()
+        print('resuming from', partial, int(done_m.sum()), 'pairs already scored')
 known = {}
 if args.reuse:  # e.g. top-100 run reusing the top-50 scores: only ranks 51-100 are new work
     zr = np.load(args.reuse)
@@ -78,6 +91,8 @@ pairs = []
 for r in range(len(qidx)):
     kd = known.get((str(splits[r]), int(qidx[r])), {})
     for k in range(cands.shape[1]):
+        if done_m[r, k]:
+            continue
         v = kd.get(int(cands[r, k]))
         if v is None:
             pairs.append((r, k))
@@ -86,7 +101,11 @@ for r in range(len(qidx)):
 print('pairs to score', len(pairs), 'reused', cands.size - len(pairs))
 # length bucketing: sort pairs by rough char length to minimise padding
 lens = np.array([len(rev(splits[r], qidx[r])) + len(CAT_TEXTS[cands[r, k]]) for r, k in pairs])
-order = np.argsort(lens)
+order = np.argsort(lens, kind='stable')
+if args.shard:
+    sk, sn = map(int, args.shard.split('/'))
+    order = order[sk::sn]
+    print('shard', args.shard, 'pairs', len(order))
 t0 = time.time()
 with torch.no_grad():
     for b in range(0, len(order), args.bs):
@@ -99,10 +118,15 @@ with torch.no_grad():
             s = model(enc['input_ids'], enc['attention_mask']).float().cpu().numpy()
         for j, v in zip(idx, s):
             scores[pairs[j]] = v
+            done_m[pairs[j]] = True
+        if (b // args.bs) % 300 == 299:
+            np.savez(partial + '.tmp.npz', cands=cands, scores=scores, done=done_m)
+            os.replace(partial + '.tmp.npz', partial)
         if (b // args.bs) % 200 == 0:
             done = b + len(idx)
             print(f'{done}/{len(order)} pairs, {done / (time.time() - t0):.0f} pairs/s', flush=True)
-out = args.out or args.cands.replace('_cands.npz', '_cross.npz')
-np.savez(out, split=splits, qidx=qidx, cands=cands, scores=scores)
+np.savez(out, split=splits, qidx=qidx, cands=cands, scores=scores, done=done_m)
 print('saved', out)
+if os.path.exists(partial):
+    os.remove(partial)
 save_manifest(os.path.basename(out).replace('.npz', ''), args, n_pairs=len(pairs))
