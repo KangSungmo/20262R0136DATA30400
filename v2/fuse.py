@@ -29,6 +29,12 @@ p.add_argument('--save_cands', type=int, default=0, help='save top-N fused candi
 p.add_argument('--pseudo_out', default='', help='write confident test pairs (test mode)')
 p.add_argument('--exclude_train', type=int, default=int(os.environ.get('EXCLUDE_TRAIN', 0)),
                help='1 = drop train products from candidates. Kaggle showed test products DO overlap train, so default 0')
+p.add_argument('--known', type=int, default=0,
+               help='1 = add known-review features for products that appear in train (rev_topk.npz needed)')
+p.add_argument('--w_rev', type=float, default=0.5, help='BM25 review<->train-review weight')
+p.add_argument('--w_rev_dense', type=float, default=0.0, help='dense review<->train-review weight')
+p.add_argument('--w_time', type=float, default=0.3, help='median review-date proximity weight')
+p.add_argument('--w_near', type=float, default=0.3, help='nearest review-date proximity weight')
 p.add_argument('--cross', nargs='*', default=[], help='cross-encoder score npz files from cross_rerank.py')
 args = p.parse_args()
 
@@ -81,6 +87,40 @@ for d in dense:
         for k, r in enumerate(range(st, min(st + 2048, nq))):
             cand[r].extend(allowed[top[k]].tolist())
     dense_full.append((Qall, d['doc_emb'].astype(np.float32)))
+# ---- known-review signals (train products whose five reviews we already have) ----
+if args.known:
+    known_q = np.array([i for i, q in enumerate(train) if args.mode == 'test' or q['query_id'] in tr_ids])
+    is_known_q = np.zeros(len(train), bool); is_known_q[known_q] = True
+    q_item = np.array([item_index[q['item_id']] for q in train])
+    _rv = np.load(os.path.join(OUT_DIR, 'rev_topk.npz')); rv = {k: _rv[k] for k in _rv.files}
+    rev_bm, rev_dn = [], []
+    for r, (s, i) in enumerate(src):
+        tq, ts = rv[s + '_idx'][i], rv[s + '_score'][i]
+        m = is_known_q[tq]
+        d = {}
+        for it, v in zip(q_item[tq[m]].tolist(), ts[m].tolist()):
+            d.setdefault(it, v)
+        rev_bm.append((d, float(ts[m][-1]) if m.any() else 0.0))
+        cand[r].extend(list(d)[:50])
+    for d_ in dense:
+        TE = d_['train_emb'][known_q].astype(np.float32)
+        Qall = np.stack([qemb(d_, s, i) for s, i in src]).astype(np.float32)
+        for st in range(0, nq, 2048):
+            S = Qall[st:st + 2048] @ TE.T
+            top = np.argsort(-S, 1)[:, :50]
+            for k, r in enumerate(range(st, min(st + 2048, nq))):
+                d = {}
+                for j in top[k]:
+                    d.setdefault(int(q_item[known_q[j]]), float(S[k, j]))
+                rev_dn.append((d, float(S[k, top[k][-1]])))
+                cand[r].extend(list(d))
+        break  # first dense model only
+    # review dates (days): per train product, its five dates; per query, its five dates
+    days = lambda q: np.array([r['timestamp'] for r in q['reviews']], np.float64) / 864e5
+    item_days = np.full((N, 5), np.nan)
+    for j in known_q:
+        item_days[q_item[j]] = days(train[j])
+    q_days = np.stack([days(train[i] if s == 'train' else test[i]) for s, i in src])
 L = max(len(set(c)) for c in cand)
 C = np.full((nq, L), -1, np.int64)
 for r in range(nq):
@@ -131,6 +171,31 @@ if cross_rows:
     names.append('cross')
 
 
+known_feats = []
+if args.known:
+    def from_dict(lst):
+        X = np.zeros((nq, L), np.float32)
+        for r, (d, floor) in enumerate(lst):
+            X[r] = [d.get(int(c), floor) for c in Cs[r]]
+        return X
+    known_feats.append((args.w_rev, zscore(np.log1p(np.maximum(from_dict(rev_bm), 0)))))
+    if rev_dn and args.w_rev_dense:
+        known_feats.append((args.w_rev_dense, zscore(from_dict(rev_dn))))
+    tmed = np.full((nq, L), np.nan); tnear = np.full((nq, L), np.nan)
+    item_med = np.median(item_days, 1)                     # nan for products without train reviews
+    q_med = np.median(q_days, 1)
+    tmed = -np.log1p(np.abs(item_med[Cs] - q_med[:, None]))
+    for st in range(0, nq, 1024):
+        A = item_days[Cs[st:st + 1024]]                     # (b, L, 5)
+        B = q_days[st:st + 1024][:, None, None, :]          # (b, 1, 1, 5)
+        tnear[st:st + 1024] = -np.log1p(np.abs(A[..., None] - B).min(axis=(2, 3)))
+    for w_, T in [(args.w_time, tmed), (args.w_near, tnear)]:
+        lo = np.nanmin(np.where(valid, T, np.nan), 1, keepdims=True)  # unknown products get the row minimum
+        T = np.nan_to_num(np.where(np.isnan(T), lo, T), nan=0.0)
+        known_feats.append((w_, zscore(T)))
+    print('known-review features on; weights', [w for w, _ in known_feats])
+
+
 def inv_softmax(Z, a, t):
     X = np.where(valid, Z / t, -np.inf)
     E = np.exp(X - X[valid].max())
@@ -149,8 +214,14 @@ def recall(score):
     return float(np.mean([g in row for g, row in zip(gold, t)]))
 
 
+USE_KNOWN = [args.mode == 'test']  # val products never have train reviews: tune base weights without them
+
+
 def fused(w):
-    return zscore(sum(wi * f for wi, f in zip(w, feats)))
+    base = zscore(sum(wi * f for wi, f in zip(w, feats)))
+    if known_feats and USE_KNOWN[0]:
+        base = zscore(base + sum(wk * f for wk, f in known_feats))
+    return base
 
 
 if args.mode == 'val':
@@ -176,6 +247,11 @@ if args.mode == 'val':
                 best = (rc, dict(best[1], a=a, t=t))
     print('raw fused (no inv-softmax)', round(recall(F_), 4))
     print('BEST', best)
+    if known_feats:
+        USE_KNOWN[0] = True
+        print('val with known-review features (cost on queries whose product has no train reviews):',
+              recall(inv_softmax(fused(best[1]['w']), best[1]['a'], best[1]['t'])))
+        USE_KNOWN[0] = False
     if args.save_cands:
         P_ = best[1]
         sc = inv_softmax(fused(P_['w']), P_['a'], P_['t'])
