@@ -27,8 +27,7 @@ if [ "$STEP" = a1 ]; then
     --reuse $O/test_cross.npz --out $O/test_cross_top100.npz
   python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_top100.npz $O/test_cross_top100.npz \
     --params $O/fuse_params_final_top100.json | tee $O/a1.log
-  echo "top-50 cross (main run):"; python -c "import json;print(json.load(open('$O/fuse_params_final.json'))['val_recall10'])"
-  echo "top-100 cross (A1):";      python -c "import json;print(json.load(open('$O/fuse_params_final_top100.json'))['val_recall10'])"
+  python -c "import json;print('A1 final val R@10: top-50 cross (main)', json.load(open('$O/fuse_params_final.json'))['val_recall10'], '| top-100 cross', json.load(open('$O/fuse_params_final_top100.json'))['val_recall10'])"
 fi
 
 if [ "$STEP" = a3 ]; then
@@ -43,6 +42,5 @@ if [ "$STEP" = a3 ]; then
   # test cross = the main run's top-50 file, so the only difference from fuse_params_final.json is the val top-50
   python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_attn_$TAG.npz $O/test_cross.npz \
     --params $O/fuse_params_final_attn_$TAG.json | tee $O/a3_${TAG}_final.log
-  echo "final val R@10 with attention reranker:"
-  python -c "import json;print(json.load(open('$O/fuse_params_final_attn_$TAG.json'))['val_recall10'])"
+  python -c "import json;print('A3 final val R@10 with attention reranker top-50:', json.load(open('$O/fuse_params_final_attn_$TAG.json'))['val_recall10'])"
 fi
