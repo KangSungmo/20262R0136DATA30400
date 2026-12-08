@@ -27,6 +27,8 @@ p.add_argument('--params', default=os.path.join(OUT_DIR, 'fuse_params.json'))
 p.add_argument('--out', default='')
 p.add_argument('--save_cands', type=int, default=0, help='save top-N fused candidates for reranking')
 p.add_argument('--pseudo_out', default='', help='write confident test pairs (test mode)')
+p.add_argument('--exclude_train', type=int, default=int(os.environ.get('EXCLUDE_TRAIN', 0)),
+               help='1 = drop train products from candidates. Kaggle showed test products DO overlap train, so default 0')
 p.add_argument('--cross', nargs='*', default=[], help='cross-encoder score npz files from cross_rerank.py')
 args = p.parse_args()
 
@@ -43,7 +45,7 @@ banned = np.zeros(N, bool)
 if args.mode == 'val':
     val_rows = [i for i, q in enumerate(train) if q['query_id'] in va_ids]
     for q in train:
-        if q['query_id'] in tr_ids:
+        if args.exclude_train and q['query_id'] in tr_ids:
             banned[item_index[q['item_id']]] = True
     gold = np.array([item_index[train[i]['item_id']] for i in val_rows])
     # rows: ('train', i) for val, then ('test', j)
@@ -51,7 +53,8 @@ if args.mode == 'val':
     n_eval = len(val_rows)
 else:
     for q in train:
-        banned[item_index[q['item_id']]] = True
+        if args.exclude_train:
+            banned[item_index[q['item_id']]] = True
     src = [('test', j) for j in range(len(test))]
     n_eval = 0
 allowed = np.where(~banned)[0]
