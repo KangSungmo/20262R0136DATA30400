@@ -9,7 +9,7 @@ usage: python cross_rerank.py --cands ../v2_outputs/test_cands.npz --ckpt <epoch
 import argparse, glob, os, time
 import numpy as np, torch, torch.nn as nn
 from transformers import AutoConfig, AutoModel, AutoTokenizer
-from common import load_all, OUT_DIR, set_seed
+from common import load_all, OUT_DIR, set_seed, save_manifest
 
 p = argparse.ArgumentParser()
 p.add_argument('--cands', required=True)
@@ -90,3 +90,4 @@ with torch.no_grad():
 out = args.out or args.cands.replace('_cands.npz', '_cross.npz')
 np.savez(out, split=splits, qidx=qidx, cands=cands, scores=scores)
 print('saved', out)
+save_manifest(os.path.basename(out).replace('.npz', ''), args, n_pairs=len(pairs))
