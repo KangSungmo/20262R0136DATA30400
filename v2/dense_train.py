@@ -30,6 +30,9 @@ p.add_argument('--hard_to', type=int, default=60)
 p.add_argument('--pseudo', default='', help='npz with test_q, item arrays of pseudo pairs (full mode)')
 p.add_argument('--tag', default='')
 p.add_argument('--limit', type=int, default=0, help='debug: use only N training queries')
+p.add_argument('--rr_weight', type=float, default=0.0,
+               help='review-review contrastive weight (Alex pair-loss idea). 0 = off, identical to the base run')
+p.add_argument('--rr_qlen', type=int, default=256, help='token budget of each review subset in the rr loss')
 p.add_argument('--no_grad_ckpt', action='store_true', help='disable gradient checkpointing (needs >24GB at bs 32)')
 args = p.parse_args()
 set_seed(42)
@@ -69,13 +72,13 @@ doc_texts = ['product: ' + doc_text_dense(c) for c in cat]
 SEP = tok.sep_token or ' | '
 
 
-def build_query(revs, shuffle=False):
+def build_query(revs, shuffle=False, qlen=None):
     """Fair token budget: short reviews keep everything, the rest is split among long ones."""
     revs = list(revs)
     if shuffle:
         random.shuffle(revs)
     ids = [tok(r, add_special_tokens=False)['input_ids'] for r in revs]
-    budget = args.qlen - 2 - len(ids) - 2
+    budget = (qlen or args.qlen) - 2 - len(ids) - 2
     lens = [len(x) for x in ids]
     alloc = [0] * len(ids)
     remaining, order = budget, sorted(range(len(ids)), key=lambda i: lens[i])
@@ -100,7 +103,7 @@ opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
 steps = args.epochs * math.ceil(len(pairs) / args.bs)
 sched = torch.optim.lr_scheduler.LambdaLR(
     opt, lambda s: min(1.0, s / max(1, int(0.06 * steps))) * max(0.0, (steps - s) / max(1, steps - int(0.06 * steps))))
-step = 0
+step, rr_run = 0, 0.0
 for ep in range(args.epochs):
     model.train()
     order = np.random.permutation(len(pairs))
@@ -124,13 +127,34 @@ for ep in range(args.epochs):
         logits = logits.masked_fill(same, -1e4)
         target = torch.arange(len(batch), device=dev)
         loss = F.cross_entropy(logits, target) + F.cross_entropy(logits[:, :len(batch)].T, target)
+        if args.rr_weight > 0:
+            # Review-review contrastive term (Alex's ColBERT pair loss, in-batch version):
+            # split each query's reviews into two disjoint random subsets (e.g. 2 vs 3);
+            # subset A of query i must find subset B of query i among all B's in the batch.
+            # This trains "reviews of the same product look alike", the same similarity the
+            # test-review <-> train-review matching signal uses at inference.
+            sub_a, sub_b = [], []
+            for revs, _, _ in batch:
+                revs = list(revs)
+                random.shuffle(revs)
+                k = max(1, len(revs) // 2)
+                sub_a.append(build_query(revs[:k], qlen=args.rr_qlen))
+                sub_b.append(build_query(revs[k:] or revs[:k], qlen=args.rr_qlen))
+            ua, ub = encode(sub_a, args.rr_qlen), encode(sub_b, args.rr_qlen)
+            rr = ua @ ub.T / args.temp
+            dup = (gold_t[None, :] == gold_t[:, None])
+            dup[torch.arange(len(batch)), torch.arange(len(batch))] = False
+            rr = rr.masked_fill(dup, -1e4)
+            rr_loss = 0.5 * (F.cross_entropy(rr, target) + F.cross_entropy(rr.T, target))
+            loss = loss + args.rr_weight * rr_loss
+            rr_run = 0.98 * rr_run + 0.02 * rr_loss.item() if step > 0 else rr_loss.item()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step(); sched.step(); step += 1
         run = 0.98 * run + 0.02 * loss.item() if step > 1 else loss.item()
         if step % 50 == 0:
-            print(f'ep {ep} step {step}/{steps} loss {run:.4f} {time.time() - t0:.0f}s', flush=True)
+            print(f'ep {ep} step {step}/{steps} loss {run:.4f}' + (f' rr {rr_run:.4f}' if args.rr_weight > 0 else '') + f' {time.time() - t0:.0f}s', flush=True)
 
 # ---------- save weights (reproducibility; re-encoding new text later) ----------
 model_dir = os.path.join(OUT_DIR, f'dense_{tag}_model')
