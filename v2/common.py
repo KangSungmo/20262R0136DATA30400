@@ -63,3 +63,19 @@ def doc_text_dense(c):
     if c.get('description'):
         parts.append(clean(c['description']))
     return ' | '.join(parts)
+
+
+def save_manifest(name, args, **extra):
+    """Write <name>_manifest.json next to the outputs: CLI args, seed, library versions, extras."""
+    import json, sys, platform
+    info = {'args': vars(args) if hasattr(args, '__dict__') else args, 'seed': 42,
+            'python': sys.version.split()[0], 'platform': platform.platform()}
+    for mod in ('torch', 'transformers', 'numpy', 'bm25s'):
+        try:
+            info[mod] = __import__(mod).__version__
+        except Exception:
+            pass
+    info.update(extra)
+    path = os.path.join(OUT_DIR, f'{name}_manifest.json')
+    json.dump(info, open(path, 'w'), indent=1, default=str)
+    return path

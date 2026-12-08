@@ -13,7 +13,7 @@ Outputs: dense_<tag>.npz with doc_emb (50k x d), train_emb, test_emb (fp16).
 import argparse, math, os, random, time
 import numpy as np, torch, torch.nn.functional as F
 from transformers import AutoConfig, AutoModel, AutoTokenizer
-from common import load_all, load_split, review_texts, doc_text_dense, OUT_DIR, set_seed
+from common import load_all, load_split, review_texts, doc_text_dense, OUT_DIR, set_seed, save_manifest
 
 p = argparse.ArgumentParser()
 p.add_argument('--mode', default='val', choices=['val', 'full'])
@@ -137,6 +137,7 @@ model_dir = os.path.join(OUT_DIR, f'dense_{tag}_model')
 model.save_pretrained(model_dir)
 tok.save_pretrained(model_dir)
 print('saved model', model_dir)
+save_manifest(f'dense_{tag}', args, steps=step, final_running_loss=run, n_pairs=len(pairs), model_dir=model_dir)
 
 # ---------- encode ----------
 model.eval()

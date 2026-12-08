@@ -16,7 +16,7 @@ Two facts about the data drive this stage:
 """
 import argparse, csv, json, os
 import numpy as np
-from common import load_all, load_split, OUT_DIR
+from common import load_all, load_split, OUT_DIR, save_manifest
 
 p = argparse.ArgumentParser()
 p.add_argument('--mode', default='val', choices=['val', 'test'])
@@ -273,6 +273,7 @@ else:
             assert len(set(row.tolist())) == 10
             w.writerow([test[i]['query_id']] + [ids[k] for k in row])
     print('wrote', out)
+    save_manifest(os.path.basename(out).replace('.csv', ''), args, params=P)
     if args.save_cands:
         o = np.argsort(-np.where(valid, final, -np.inf), 1)[:, :args.save_cands]
         np.savez(os.path.join(OUT_DIR, 'test_cands.npz'), split=np.array(['test'] * nq),
