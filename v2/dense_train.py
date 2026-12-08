@@ -12,7 +12,7 @@ Outputs: dense_<tag>.npz with doc_emb (50k x d), train_emb, test_emb (fp16).
 """
 import argparse, math, os, random, time
 import numpy as np, torch, torch.nn.functional as F
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoTokenizer
 from common import load_all, load_split, review_texts, doc_text_dense, OUT_DIR, set_seed
 
 p = argparse.ArgumentParser()
@@ -59,8 +59,10 @@ if args.limit:
 print('training pairs:', len(pairs), 'device', dev, amp_dtype)
 
 tok = AutoTokenizer.from_pretrained(args.model)
-extra = {'reference_compile': False} if 'modernbert' in args.model.lower() else {}
-model = AutoModel.from_pretrained(args.model, **extra).to(dev)
+cfg = AutoConfig.from_pretrained(args.model)
+if hasattr(cfg, 'reference_compile'):
+    cfg.reference_compile = False  # no torch.compile on SageMaker (same as the ModernBERT cross notebook)
+model = AutoModel.from_pretrained(args.model, config=cfg).to(dev)
 if args.grad_ckpt:
     model.gradient_checkpointing_enable()
 doc_texts = ['product: ' + doc_text_dense(c) for c in cat]
