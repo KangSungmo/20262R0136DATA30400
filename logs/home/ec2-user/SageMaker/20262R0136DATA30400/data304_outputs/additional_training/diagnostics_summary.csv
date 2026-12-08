@@ -1,0 +1,2 @@
+epoch,additional_epoch,ann_per_token,ann_pool,candidate_topk,n_queries,ann_hits,colbert_hits,top1_hits,ann_recall_at_pool,colbert_recall_at_k,cross_precision_at_1,cross_recall_at_10,ann_recall_at_900,colbert_recall_at_100,report_dir
+4,2,1024,900,100,350,300,234,85,0.8571428571428571,0.6685714285714286,0.2428571428571428,0.5142857142857142,0.8571428571428571,0.6685714285714286,/home/ec2-user/SageMaker/20262R0136DATA30400/data304_outputs/additional_training/epoch_04/validation/ceb78ae25a85794679ea
