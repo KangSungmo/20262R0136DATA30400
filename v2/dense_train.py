@@ -132,6 +132,12 @@ for ep in range(args.epochs):
         if step % 50 == 0:
             print(f'ep {ep} step {step}/{steps} loss {run:.4f} {time.time() - t0:.0f}s', flush=True)
 
+# ---------- save weights (reproducibility; re-encoding new text later) ----------
+model_dir = os.path.join(OUT_DIR, f'dense_{tag}_model')
+model.save_pretrained(model_dir)
+tok.save_pretrained(model_dir)
+print('saved model', model_dir)
+
 # ---------- encode ----------
 model.eval()
 
