@@ -27,6 +27,12 @@ p.add_argument('--bs', type=int, default=128)
 p.add_argument('--lr', type=float, default=1e-3, help='MLP / expert lr')
 p.add_argument('--lr_head', type=float, default=1e-4, help='lr of the linear head that starts from the cross-encoder')
 p.add_argument('--hidden', type=int, default=256)
+p.add_argument('--depth', type=int, default=1, help='hidden layers per MLP/expert (1 = 768->hidden->1)')
+p.add_argument('--dropout', type=float, default=0.0)
+p.add_argument('--loss', default='softplus', choices=['softplus', 'sigmoid'],
+               help='softplus: push grows to a constant for golds far below place 10; sigmoid: smooth 0/1 '
+                    '"gold in top-10", push is largest right at the boundary and fades for hopeless golds')
+p.add_argument('--temp', type=float, default=1.0, help='sigmoid loss: sigmoid(x / temp)')
 p.add_argument('--margin', type=float, default=1.0)
 p.add_argument('--aux', type=float, default=0.1, help='weight of the listwise CE term')
 p.add_argument('--tag', default='moe')
@@ -92,7 +98,11 @@ D = W0.shape[1]
 class Expert(nn.Module):
     def __init__(self, din):
         super().__init__()
-        self.net = nn.Sequential(nn.LayerNorm(din), nn.Linear(din, args.hidden), nn.GELU(), nn.Linear(args.hidden, 1))
+        layers, d = [nn.LayerNorm(din)], din
+        for _ in range(args.depth):
+            layers += [nn.Linear(d, args.hidden), nn.GELU(), nn.Dropout(args.dropout)]
+            d = args.hidden
+        self.net = nn.Sequential(*layers, nn.Linear(d, 1))
         nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, x):
@@ -126,7 +136,8 @@ def boundary_loss(s, y):
     neg = s.masked_fill(y, -1e4)
     kth = min(10, s.shape[1] - 1)
     s10 = neg.topk(kth, dim=1).values[:, -1]           # the negative holding place 10
-    lb = F.softplus(s10 - sg + args.margin)
+    x = s10 - sg + args.margin
+    lb = F.softplus(x) if args.loss == 'softplus' else torch.sigmoid(x / args.temp)
     lce = -(F.log_softmax(s, 1) * y).sum(1)
     return lb, lce
 

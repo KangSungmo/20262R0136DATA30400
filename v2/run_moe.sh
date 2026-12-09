@@ -27,15 +27,20 @@ echo "== 4/5 heads E0-E4 (minutes) $(date)"
 python moe_train.py --train $O/train_cross_top$K.npz --val $O/val_cross_vec.npz --ckpt $CROSS_CKPT --tag moe
 python moe_train.py --train $O/train_cross_top$K.npz --val $O/val_cross_vec.npz --ckpt $CROSS_CKPT --tag moe_lr3 \
   --lr_head 1e-3 --lr 3e-3   # same, 10x / 3x learning rates (is 1e-4 too timid for the head?)
+python moe_train.py --train $O/train_cross_top$K.npz --val $O/val_cross_vec.npz --ckpt $CROSS_CKPT --tag moe_sig \
+  --loss sigmoid --exps E1 E2 E3 E4   # sigmoid boundary loss: focus on golds near place 10
+python moe_train.py --train $O/train_cross_top$K.npz --val $O/val_cross_vec.npz --ckpt $CROSS_CKPT --tag moe_deep \
+  --depth 3 --hidden 512 --dropout 0.1 --exps E2 E3   # deeper MLP / experts: does more capacity help or overfit?
 
 echo "== 5/5 final fusion on val: head score REPLACES the cross score (test rows keep the main cross, as a stand-in) $(date)"
-for T in moe moe_lr3; do for E in E0 E1 E2 E3 E4; do
+for T in moe moe_lr3 moe_sig moe_deep; do for E in E0 E1 E2 E3 E4; do
   [ -f $O/val_${T}_$E.npz ] || continue
   python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_${T}_$E.npz $O/test_cross.npz \
     --params $O/fuse_params_final_${T}_$E.json > $O/fuse_${T}_$E.log 2>&1
 done; done
 echo "== RESULTS (main final val R@10 = 0.731, CE alone = 0.7005)"
-for T in moe moe_lr3; do
+for T in moe moe_lr3 moe_sig moe_deep; do
+  [ -f $O/$T/train.log ] || continue
   grep -E "^\[(train|val)\]|BEST" $O/$T/train.log | tail -7
   for E in E0 E1 E2 E3 E4; do
     [ -f $O/fuse_params_final_${T}_$E.json ] && python -c "import json;p=json.load(open('$O/fuse_params_final_${T}_$E.json'));print('MOE_FINAL $T $E val R@10', p['val_recall10'], p['names'], p['w'])"
