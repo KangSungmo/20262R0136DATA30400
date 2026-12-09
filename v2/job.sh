@@ -4,7 +4,7 @@
 #   STOP=1 bash v2/job.sh NAME COMMAND...     same, and stop the notebook instance if the command succeeds
 # What it does:
 #   * runs COMMAND in v2/ in the background (survives closing the terminal), log -> ~/SageMaker/logs/NAME.log
-#   * picks a python that has torch + transformers>=4.48 and puts it first on PATH, so `python` is the right one
+#   * picks a python that has torch (installs transformers>=4.48 if missing) and puts it first on PATH
 #   * refuses to start while another job.sh job is running (never two GPU jobs on one instance)
 #   * last log line: JOB_EXIT <code> <date>
 # SageMaker's idle auto-stop only sees notebook kernels, not terminals: keep the keep-alive cell running
@@ -18,10 +18,15 @@ if [ -z "${JOB_INNER:-}" ]; then
   sleep 1; echo "started $NAME (pid $!), log: $LOG"; echo "watch: tail -f $LOG"; exit 0
 fi
 PY=""
-for p in $(which -a python python3 2>/dev/null) $HOME/anaconda3/envs/*/bin/python; do
-  "$p" -c "import torch, transformers as t; assert tuple(map(int, t.__version__.split('.')[:2])) >= (4, 48)" 2>/dev/null && PY=$p && break
+# prefer a python that already has torch; packages installed with pip are lost when the instance stops,
+# so transformers>=4.48 (ModernBERT) is installed into it here if missing
+for p in $HOME/anaconda3/envs/pytorch*/bin/python $(which -a python python3 2>/dev/null) $HOME/anaconda3/envs/*/bin/python; do
+  [ -x "$p" ] && "$p" -c "import torch" 2>/dev/null && PY=$p && break
 done
-[ -z "$PY" ] && { echo "no python with torch + transformers>=4.48"; echo "JOB_EXIT 99 $(date)"; exit 99; }
+[ -z "$PY" ] && { echo "no python with torch"; echo "JOB_EXIT 99 $(date)"; exit 99; }
+"$PY" -c "import transformers as t; assert tuple(map(int, t.__version__.split('.')[:2])) >= (4, 48)" 2>/dev/null || {
+  echo "installing transformers>=4.48 into $PY"; "$PY" -m pip install -q "transformers>=4.48" scipy bm25s PyStemmer; }
+"$PY" -c "import transformers as t; print('transformers', t.__version__)" || { echo "JOB_EXIT 98 $(date)"; exit 98; }
 export PATH="$(dirname "$PY"):$PATH"
 echo "job $NAME | python $PY | $(date)"; echo "cmd: $*"
 nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader 2>/dev/null
