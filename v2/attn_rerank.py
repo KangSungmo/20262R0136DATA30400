@@ -52,7 +52,16 @@ p.add_argument('--test_epoch', type=int, default=0, help='epoch used for test (1
 p.add_argument('--save_cands', type=int, default=100, help='write top-N of the new ranking for cross_rerank.py')
 p.add_argument('--seed', type=int, default=42)
 p.add_argument('--limit', type=int, default=0, help='debug: use only N val queries')
+p.add_argument('--train_union', default='', help='union of the 18k split-train queries (train_union.py): added to '
+               'the training set of every fold (A4-가; the dense model saw them, val stays the honest test)')
+p.add_argument('--limit_train', type=int, default=0, help='debug: use only N train-union queries')
+p.add_argument('--standalone', type=int, default=0, help='1: score = g alone (no fused base), as in the notebook')
+p.add_argument('--neg', default='fused', choices=['fused', 'notebook'],
+               help="fused: --hard hardest + --rand random of the fused top-K; notebook: 8 negatives as in Alex's "
+                    'notebook = 4 hardest fused, 2 strata (ranks 5-50, 51-K), 1 random product, 1 same-category product')
 args = p.parse_args()
+if args.neg == 'notebook' and not args.standalone:
+    p.error('--neg notebook picks products outside the fused top-K (no base score): use --standalone 1')
 set_seed(args.seed)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'
 amp = torch.bfloat16 if dev == 'cuda' and torch.cuda.is_bf16_supported() else torch.float32
@@ -86,6 +95,8 @@ def load_union(path):
     u['topk_base'] = np.take_along_axis(base, o, 1).astype(np.float32)
     u['topk_valid'] = np.isfinite(u['topk_base'])
     u['topk_base'] = np.where(u['topk_valid'], u['topk_base'], 0).astype(np.float32)
+    u['gpos'] = np.array([np.flatnonzero(u['topk'][r] == u['gold'][r])[0] if (u['topk'][r] == u['gold'][r]).any()
+                          else -1 for r in range(len(u['gold']))])
     return u
 
 
@@ -176,7 +187,7 @@ def predict(models, u, rows):
 
 
 def new_ranking(u, rows, G):
-    s = np.where(u['topk_valid'][rows], u['topk_base'][rows] + G, -np.inf)
+    s = np.where(u['topk_valid'][rows], (0 if args.standalone else u['topk_base'][rows]) + G, -np.inf)
     o = np.argsort(-s, 1, kind='stable')
     return np.take_along_axis(u['topk'][rows], o, 1)
 
@@ -189,19 +200,60 @@ def recall_at(ranked, gold, ks=(10, 20, 50, 100, 200)):
 val = load_union(args.val_union)
 nval = len(val['gold']) if not args.limit else args.limit
 gold = val['gold'][:nval]
-gpos = np.array([np.flatnonzero(val['topk'][r] == gold[r])[0] if (val['topk'][r] == gold[r]).any() else -1
-                 for r in range(nval)])
+gpos = val['gpos'][:nval]
 print('val queries', nval, '| gold in fused top-%d: %.4f' % (args.rerank_k, np.mean(gpos >= 0)))
 print('fused (base) recall', recall_at(val['topk'][:nval], gold))
+tru = load_union(args.train_union) if args.train_union else None
+ntr = 0 if tru is None else (min(args.limit_train, len(tru['gold'])) if args.limit_train else len(tru['gold']))
+if tru is not None:
+    print('train-union queries', ntr, '| gold in fused top-%d: %.4f' % (args.rerank_k, np.mean(tru['gpos'][:ntr] >= 0)))
+NDOC = len(doc_len)
+ITEM_CAT, CAT_ITEMS = {}, {}
+if args.neg == 'notebook':
+    # same-category negatives: categories known from the split-train gold products only (as in the notebook)
+    from common import load_all, load_split
+    _cat, _train, _ = load_all()
+    _idx = {c['item_id']: i for i, c in enumerate(_cat)}
+    _tr, _ = load_split()
+    for q in _train:
+        if q['query_id'] in _tr and q.get('category_path'):
+            it = _idx[q['item_id']]
+            ITEM_CAT[it] = q['category_path']
+            CAT_ITEMS.setdefault(q['category_path'], []).append(it)
+    del _cat, _train
 
 
-def make_group(r, rng):
-    """[gold, hardest fused negatives, random negatives from the rest of the top-K]"""
-    neg = [k for k in range(args.rerank_k) if k != gpos[r] and val['topk_valid'][r, k]]
-    hard = neg[:args.hard]
-    rest = neg[args.hard:]
-    pick = [gpos[r]] + hard + rng.sample(rest, min(args.rand, len(rest)))
-    return np.array(pick)
+def make_group(u, r, rng):
+    """-> (products [G], base [G]); column 0 = gold"""
+    if args.neg == 'fused':  # [gold, hardest fused negatives, random negatives from the rest of the top-K]
+        neg = [k for k in range(args.rerank_k) if k != u['gpos'][r] and u['topk_valid'][r, k]]
+        pick = np.array([u['gpos'][r]] + neg[:args.hard] + rng.sample(neg[args.hard:], min(args.rand, len(neg[args.hard:]))))
+        return u['topk'][r][pick], u['topk_base'][r][pick]
+    g = int(u['gold'][r])
+    negs = [int(x) for x in u['topk'][r][u['topk_valid'][r]] if x != g]  # fused order
+    used = {g}
+    out = [g]
+
+    def take(pool, n):
+        pool = [x for x in pool if x not in used]
+        for x in (pool[:n] if n == 'head' else rng.sample(pool, min(n, len(pool)))):
+            used.add(x); out.append(x)
+
+    out_hard = negs[:4]
+    for x in out_hard:
+        used.add(x); out.append(x)
+    take(negs[4:50], 1)
+    take(negs[50:], 1)
+    while len(out) < 8:  # 1 random product (more if a stratum was empty)
+        x = rng.randrange(NDOC)
+        if x not in used:
+            used.add(x); out.append(x)
+    take([x for x in CAT_ITEMS.get(ITEM_CAT.get(g), []) if x < NDOC], 1)
+    while len(out) < 9:
+        x = rng.randrange(NDOC)
+        if x not in used:
+            used.add(x); out.append(x)
+    return np.array(out[:9]), np.zeros(9, np.float32)
 
 
 rng_f = np.random.default_rng(args.seed)
@@ -217,11 +269,14 @@ def say(msg):
 say(f'args {json.dumps(vars(args))}')
 for f in range(args.folds):
     set_seed(args.seed + f)
-    tr = [r for r in range(nval) if fold_of[r] != f and gpos[r] >= 0]  # gold outside top-K: nothing to learn
+    # fused negatives need the gold inside the top-K; notebook negatives use the gold product directly
+    keep = (lambda u, r: True) if args.neg == 'notebook' else (lambda u, r: u['gpos'][r] >= 0)
+    tr = [r for r in range(nval) if fold_of[r] != f and keep(val, r)]
+    tr_t = [] if tru is None else [r for r in range(ntr) if keep(tru, r)]
     te = np.array([r for r in range(nval) if fold_of[r] == f])
     model = AttentionScorer(D, args.heads, args.dropout, args.gmax).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
-    steps = args.epochs * ((len(tr) + args.bs - 1) // args.bs)
+    steps = args.epochs * ((len(tr) + args.bs - 1) // args.bs + (len(tr_t) + args.bs - 1) // args.bs)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.1)
     start = 0
     last = max([e for e in range(1, args.epochs + 1) if os.path.exists(os.path.join(run_dir, f'fold{f}_ep{e}.pt'))],
@@ -237,14 +292,20 @@ for f in range(args.folds):
     rng = random.Random(f'{args.seed}|{f}')
     for ep in range(start, args.epochs):
         model.train()
-        order = list(tr); random.shuffle(order)
+        batches = []  # each batch from one union (query tokens live in per-union files)
+        for u_, rr_ in [(val, tr), (tru, tr_t)]:
+            if rr_:
+                o_ = list(rr_); random.shuffle(o_)
+                batches += [(u_, np.array(o_[i:i + args.bs])) for i in range(0, len(o_), args.bs)]
+        random.shuffle(batches)
         t0, run = time.time(), []
-        for bi in range(0, len(order), args.bs):
-            rows = np.array(order[bi:bi + args.bs])
-            grp = np.stack([make_group(r, rng) for r in rows])                     # [B, G], col 0 = gold
-            cand = np.take_along_axis(val['topk'][rows], grp, 1)
-            base = torch.from_numpy(np.take_along_axis(val['topk_base'][rows], grp, 1)).to(dev)
-            q, s = query_batch(val, rows)
+        for u_, rows in batches:
+            grp = [make_group(u_, r, rng) for r in rows]
+            cand = np.stack([x[0] for x in grp])                                     # [B, G], col 0 = gold
+            base = torch.from_numpy(np.stack([x[1] for x in grp]).astype(np.float32)).to(dev)
+            if args.standalone:
+                base = torch.zeros_like(base)
+            q, s = query_batch(u_, rows)
             dk, dm = doc_batch(torch.from_numpy(cand.astype(np.int64)).to(dev))
             with torch.autocast(device_type=dev, dtype=amp, enabled=amp != torch.float32):
                 g, _ = model(q, s, dk, dm)
