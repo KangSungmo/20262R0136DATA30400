@@ -41,3 +41,14 @@ Seeds are fixed in `common.set_seed(42)`.
 The reranker trains only on val queries (the dense model saw the 18k split-train queries, so their
 candidates are too easy); test is scored by the mean of the 5 fold models. Weights, AdamW state and
 RNG are saved per fold and epoch in `v2_outputs/attn_<tag>/`, and a stopped run resumes.
+
+## Running long jobs on SageMaker (terminal + keep-alive cell)
+
+Terminal: `bash v2/job.sh NAME python script.py ...` (add `STOP=1` in front to stop the instance when it succeeds).
+Notebook (any kernel), one cell kept running while jobs run, so the 60-min idle stop never fires:
+```
+import time, subprocess
+while subprocess.run("pgrep -f '[j]ob.sh'", shell=True).returncode == 0:
+    time.sleep(60)
+print('no job running')
+```
