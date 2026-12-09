@@ -11,6 +11,8 @@ cd "$(dirname "$0")"
 O=${OUT_DIR:-../v2_outputs}
 STEP=${STEP:-a0}
 MODEL_DIR=${MODEL_DIR:-$O/dense_val_model}   # dense model for token features (must not have seen the val queries)
+CROSS_CKPT=${CROSS_CKPT:-}                    # cross-encoder weights (auto-detected under data304_outputs/ if empty)
+CK=${CROSS_CKPT:+--ckpt $CROSS_CKPT}
 TAG=${TAG:-a3}
 P=$O/fuse_params_attn_stage1.json   # separate params file: never touches the main run's json
 
@@ -25,7 +27,7 @@ fi
 if [ "$STEP" = a1 ]; then
   # val only (2k x 50 new pairs, ~25 min). Test top-100 would be ~1M new pairs (~3 h): only if A1 wins.
   # The test file is the main top-50 one; in val mode it only enters the inverted-softmax normalisation.
-  [ -f $O/val_cross_top100.npz ]  || python cross_rerank.py --cands $O/val_cands_top100.npz  --topn 100 \
+  [ -f $O/val_cross_top100.npz ]  || python cross_rerank.py --cands $O/val_cands_top100.npz  --topn 100 $CK \
     --reuse $O/val_cross.npz  --out $O/val_cross_top100.npz
   python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_top100.npz $O/test_cross.npz \
     --params $O/fuse_params_final_top100.json | tee $O/a1.log
@@ -43,7 +45,7 @@ if [ "$STEP" = a3 ]; then
     --tag $TAG | tee -a $O/a3_$TAG.log
   # end-to-end on val: cross on the reranker's top-50 (pairs already scored in A1/top-50 are reused)
   REUSE=$O/val_cross.npz; [ -f $O/val_cross_top100.npz ] && REUSE=$O/val_cross_top100.npz
-  [ -f $O/val_cross_attn_$TAG.npz ] || python cross_rerank.py --cands $O/val_cands_attn_$TAG.npz --topn 50 \
+  [ -f $O/val_cross_attn_$TAG.npz ] || python cross_rerank.py --cands $O/val_cands_attn_$TAG.npz --topn 50 $CK \
     --reuse $REUSE --out $O/val_cross_attn_$TAG.npz
   # test cross = the main run's top-50 file, so the only difference from fuse_params_final.json is the val top-50
   python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_attn_$TAG.npz $O/test_cross.npz \
