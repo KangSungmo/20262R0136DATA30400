@@ -15,6 +15,7 @@ MODEL_DIR=${MODEL_DIR:-$O/dense_val_model}   # dense model for token features (m
 CROSS_CKPT=${CROSS_CKPT:-}                    # cross-encoder weights (auto-detected under data304_outputs/ if empty)
 CK=${CROSS_CKPT:+--ckpt $CROSS_CKPT}
 TAG=${TAG:-a3}
+# ATTN_ARGS: extra attn_rerank.py options, e.g. ATTN_ARGS="--lr 1e-4 --epochs 3 --gmax 1.0 --rand 24" (use a new TAG)
 P=$O/fuse_params_attn_stage1.json   # separate params file: never touches the main run's json
 
 if [ "$STEP" = a0 ]; then
@@ -43,7 +44,7 @@ if [ "$STEP" = a3 ]; then
   [ -f $O/attn_feats/meta.json ] || python attn_features.py --model_dir $MODEL_DIR \
     --union $O/union_val.npz $O/union_test.npz --out_dir $O/attn_feats
   python attn_rerank.py --val_union $O/union_val.npz --test_union $O/union_test.npz --feats $O/attn_feats \
-    --tag $TAG | tee -a $O/a3_$TAG.log
+    --tag $TAG ${ATTN_ARGS:-} | tee -a $O/a3_$TAG.log
   # end-to-end on val: cross on the reranker's top-50 (pairs already scored in A1/top-50 are reused)
   REUSE=$O/val_cross.npz; [ -f $O/val_cross_top100.npz ] && REUSE=$O/val_cross_top100.npz
   [ -f $O/val_cross_attn_$TAG.npz ] || python cross_rerank.py --cands $O/val_cands_attn_$TAG.npz --topn 50 $CK \

@@ -46,6 +46,8 @@ p.add_argument('--rand', type=int, default=8, help='random negatives from the re
 p.add_argument('--bs', type=int, default=8, help='queries per step')
 p.add_argument('--chunk', type=int, default=50, help='candidates scored at once at inference')
 p.add_argument('--temp', type=float, default=1.0)
+p.add_argument('--gmax', type=float, default=0.0,
+               help='bound the correction: g = gmax * tanh(g / gmax), so it can only reorder nearby ranks (0 = off)')
 p.add_argument('--test_epoch', type=int, default=0, help='epoch used for test (1-based); 0 = best OOF recall@50')
 p.add_argument('--save_cands', type=int, default=100, help='write top-N of the new ranking for cross_rerank.py')
 p.add_argument('--seed', type=int, default=42)
@@ -113,8 +115,9 @@ def query_batch(u, rows):
 class AttentionScorer(nn.Module):
     """Each review token looks only at the candidate's product tokens (one-directional cross-attention)."""
 
-    def __init__(self, dim, heads, dropout):
+    def __init__(self, dim, heads, dropout, gmax=0.0):
         super().__init__()
+        self.gmax = gmax
         self.scale = dim ** 0.5  # L2-normalised tokens have ~1/sqrt(dim) per coordinate; rescale to ~1 so the
         # MLPs see unit-size inputs (without this the scorer barely moved at lr 3e-4 in a synthetic test)
         self.attention = nn.MultiheadAttention(dim, heads, dropout=dropout, batch_first=True)
@@ -140,7 +143,10 @@ class AttentionScorer(nn.Module):
         pooled = torch.einsum('bcld,blr->bcrd', z.float(), onehot) / n_r.clamp_min(1)[:, None, :, None]
         logits = self.weight(pooled).squeeze(-1).float().masked_fill((n_r == 0)[:, None, :], -1e4)
         alpha = torch.softmax(logits, -1)
-        return (alpha * review_score).sum(-1), alpha
+        g = (alpha * review_score).sum(-1)
+        if self.gmax > 0:
+            g = self.gmax * torch.tanh(g / self.gmax)
+        return g, alpha
 
 
 def score_rows(model, u, rows, cand_idx):
@@ -213,7 +219,7 @@ for f in range(args.folds):
     set_seed(args.seed + f)
     tr = [r for r in range(nval) if fold_of[r] != f and gpos[r] >= 0]  # gold outside top-K: nothing to learn
     te = np.array([r for r in range(nval) if fold_of[r] == f])
-    model = AttentionScorer(D, args.heads, args.dropout).to(dev)
+    model = AttentionScorer(D, args.heads, args.dropout, args.gmax).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     steps = args.epochs * ((len(tr) + args.bs - 1) // args.bs)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.1)
@@ -285,7 +291,7 @@ if args.test_union:
     tst = load_union(args.test_union)
     models = []
     for f in range(args.folds):
-        m_ = AttentionScorer(D, args.heads, args.dropout).to(dev)
+        m_ = AttentionScorer(D, args.heads, args.dropout, args.gmax).to(dev)
         m_.load_state_dict(torch.load(os.path.join(run_dir, f'fold{f}_ep{best_ep}.pt'), map_location=dev,
                                       weights_only=False)['model'])
         models.append(m_)
