@@ -22,9 +22,12 @@ p.add_argument('--out', default='')
 p.add_argument('--shard', default='', help='k/n: score only every n-th pair (from position k) of the length-sorted list, '
                'so n machines split the work evenly; merge with cross_merge.py')
 p.add_argument('--reuse', default='', help='earlier *_cross.npz: pairs already scored there are copied, not recomputed')
+p.add_argument('--save_vec', type=int, default=0, help='1: also save the 768-d pooled pair vector of every pair '
+               '(fp16 memmap <out>_vecs.npy, shape (queries, topn, 768)) for heads trained on top (moe_train.py)')
 args = p.parse_args()
+assert not (args.save_vec and (args.reuse or args.shard)), '--save_vec needs every pair computed here (no --reuse/--shard)'
 set_seed(42)
-dev = 'cuda'
+dev = 'cuda' if torch.cuda.is_available() else 'cpu'  # cpu only for smoke tests
 if not args.ckpt:
     hits = sorted(glob.glob(os.path.join(os.path.dirname(OUT_DIR), 'data304_outputs', 'modernbert_cross_multiaspect',
                                          'checkpoints', '*', 'epoch_02.pt')))
@@ -55,11 +58,12 @@ class ModernCross(nn.Module):
         self.encoder = backbone
         self.ranking_head = nn.Linear(backbone.config.hidden_size, 1)
 
-    def forward(self, ids, mask):
+    def forward(self, ids, mask, return_vec=False):
         h = self.encoder(input_ids=ids, attention_mask=mask, return_dict=True).last_hidden_state
         w = mask.unsqueeze(-1).to(h.dtype)
         pooled = (h * w).sum(1, dtype=torch.float32) / mask.sum(1, keepdim=True).clamp_min(1)
-        return self.ranking_head(pooled).flatten()
+        s = self.ranking_head(pooled).flatten()
+        return (s, pooled) if return_vec else s
 
 
 model = ModernCross(AutoModel.from_config(cfg, attn_implementation='sdpa'))
@@ -82,6 +86,18 @@ if os.path.exists(partial):
     if zp['cands'].shape == cands.shape and (zp['cands'] == cands).all():
         done_m, scores = zp['done'].copy(), zp['scores'].copy()
         print('resuming from', partial, int(done_m.sum()), 'pairs already scored')
+vecs = None
+if args.save_vec:
+    from numpy.lib.format import open_memmap
+    vec_path = out.replace('.npz', '') + '_vecs.npy'
+    shape = cands.shape + (model.ranking_head.in_features,)
+    if done_m.any() and os.path.exists(vec_path):
+        vecs = open_memmap(vec_path, mode='r+')
+        assert vecs.shape == shape, (vecs.shape, shape)
+    else:
+        done_m[:] = False  # no vectors on disk for the scored pairs: start over
+        vecs = open_memmap(vec_path, mode='w+', dtype=np.float16, shape=shape)
+    print('pair vectors ->', vec_path, shape)
 known = {}
 if args.reuse:  # e.g. top-100 run reusing the top-50 scores: only ranks 51-100 are new work
     zr = np.load(args.reuse)
@@ -116,17 +132,26 @@ with torch.no_grad():
         B = [CAT_TEXTS[cands[pairs[j][0], pairs[j][1]]] for j in idx]
         enc = tok(A, text_pair=B, padding=True, truncation='longest_first', max_length=args.max_len,
                   return_token_type_ids=False, return_tensors='pt').to(dev)
-        with torch.autocast('cuda', dtype=torch.bfloat16):
-            s = model(enc['input_ids'], enc['attention_mask']).float().cpu().numpy()
-        for j, v in zip(idx, s):
+        with torch.autocast(dev, dtype=torch.bfloat16):
+            s, pv = model(enc['input_ids'], enc['attention_mask'], return_vec=True)
+            s = s.float().cpu().numpy()
+            if vecs is not None:
+                pv = pv.float().cpu().numpy().astype(np.float16)
+        for n_, (j, v) in enumerate(zip(idx, s)):
             scores[pairs[j]] = v
             done_m[pairs[j]] = True
+            if vecs is not None:
+                vecs[pairs[j]] = pv[n_]
         if (b // args.bs) % 300 == 299:
+            if vecs is not None:
+                vecs.flush()  # vectors on disk before the partial file marks them done
             np.savez(partial + '.tmp.npz', cands=cands, scores=scores, done=done_m)
             os.replace(partial + '.tmp.npz', partial)
         if (b // args.bs) % 200 == 0:
             done = b + len(idx)
             print(f'{done}/{len(order)} pairs, {done / (time.time() - t0):.0f} pairs/s', flush=True)
+if vecs is not None:
+    vecs.flush()
 np.savez(out, split=splits, qidx=qidx, cands=cands, scores=scores, done=done_m)
 print('saved', out)
 if os.path.exists(partial):
