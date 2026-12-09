@@ -91,7 +91,7 @@ fi
 if [ "$STEP" = b1 ]; then
   [ -f $O/attn_feats/union_train_qtok.npy ] || { echo "run STEP=a4 first (union_train + its features)"; exit 1; }
   python attn_rerank.py --val_union $O/union_val.npz --test_union $O/union_test.npz --train_union $O/union_train.npz \
-    --feats $O/attn_feats --tag $TAG --folds 1 --epochs 3 --lr 3e-4 --loss topk --topk_k 50 --gmax 2.0 --bs 4 \
+    --feats $O/attn_feats --tag $TAG --folds 1 --epochs 3 --lr 3e-4 --loss topk --topk_k 50 --topk_match ${TOPK_MATCH:-0.875} --gmax 2.0 --bs 4 \
     ${ATTN_ARGS:-} | tee -a $O/b1_$TAG.log
   # did more golds get into the top-50 the cross-encoder sees? (base = fused BM25+dense: @50 .875)
   REUSE=$O/val_cross.npz; [ -f $O/val_cross_top100.npz ] && REUSE=$O/val_cross_top100.npz

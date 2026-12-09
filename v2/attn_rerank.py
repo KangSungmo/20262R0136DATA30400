@@ -65,6 +65,9 @@ p.add_argument('--loss', default='ce', choices=['ce', 'topk'],
 p.add_argument('--topk_k', type=int, default=50, help='boundary rank (cross-encoder sees the top-50)')
 p.add_argument('--topk_win', type=int, default=8, help='negatives ranked k-win..k+win-1 form the boundary set')
 p.add_argument('--topk_T', type=float, default=1.0, help='temperature of the boundary softplus')
+p.add_argument('--topk_match', type=float, default=0.0,
+               help='>0: on the TRAIN union put the boundary at the smallest k whose fused recall@k reaches this value '
+                    '(train queries are easier than val: val fused recall@50 = .875 -> --topk_match 0.875)')
 p.add_argument('--topk_lambda', type=float, default=0.5, help='weight of the listwise CE term in --loss topk')
 args = p.parse_args()
 if args.loss == 'topk' and (args.standalone or args.neg != 'fused'):
@@ -265,16 +268,38 @@ def make_group(u, r, rng):
     return np.array(out[:9]), np.zeros(9, np.float32)
 
 
-def make_group_topk(u, r, s_all, rng):
+def make_group_topk(u, r, s_all, rng, k=None):
     """boundary group from the CURRENT ranking (base + g of the whole top-K, no grad):
     [gold, --hard hardest negatives, boundary negatives (ranks k-win..k+win-1), --rand random rest] -> (pick idx, nW)"""
     gp = u['gpos'][r]
     neg = [int(k) for k in np.argsort(-s_all, kind='stable') if k != gp and u['topk_valid'][r, k]]
-    k0, k1 = max(args.topk_k - args.topk_win, args.hard), args.topk_k + args.topk_win
+    k = k or args.topk_k
+    hard = min(args.hard, max(k - args.topk_win, 1))  # hard negatives stay above the boundary window
+    k0, k1 = max(k - args.topk_win, hard), k + args.topk_win
     W = neg[k0:k1]
-    rest = [x for x in neg[args.hard:] if x not in set(W)]
-    pick = [gp] + W + neg[:args.hard] + rng.sample(rest, min(args.rand, len(rest)))
+    rest = [x for x in neg[hard:] if x not in set(W)]
+    pick = [gp] + W + neg[:hard] + rng.sample(rest, min(args.rand + args.hard - hard, len(rest)))
     return np.array(pick), len(W)
+
+
+def boundary_k(u, n):
+    """rank used as the top-k boundary when training on union u"""
+    if args.loss != 'topk':
+        return args.topk_k
+    if args.topk_match > 0 and u is tru:
+        gp = u['gpos'][:n]
+        for k in range(args.topk_win + 1, args.rerank_k + 1):
+            if np.mean((gp >= 0) & (gp < k)) >= args.topk_match:
+                return k
+    return args.topk_k
+
+
+BK = {}
+if args.loss == 'topk':
+    BK['val'] = boundary_k(val, nval)
+    if tru is not None:
+        BK['train'] = boundary_k(tru, ntr)
+    print('top-k boundary used in training:', BK, '(evaluation: recall@%d)' % args.topk_k)
 
 
 rng_f = np.random.default_rng(args.seed)
@@ -328,7 +353,8 @@ for f in range(args.folds):
                     g_all = score_rows(model, u_, rows, u_['topk'][rows]).cpu().numpy()
                 model.train()
                 s_all = np.where(u_['topk_valid'][rows], u_['topk_base'][rows] + g_all, -np.inf)
-                grp = [make_group_topk(u_, r, s_all[i], rng) for i, r in enumerate(rows)]
+                kb = BK['train'] if u_ is tru else BK['val']
+                grp = [make_group_topk(u_, r, s_all[i], rng, kb) for i, r in enumerate(rows)]
                 G_ = min(len(x[0]) for x in grp)  # equal width (a query with few candidates shortens the batch)
                 pick = np.stack([x[0][:G_] for x in grp])
                 nW = min(x[1] for x in grp)
