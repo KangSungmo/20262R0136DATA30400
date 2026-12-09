@@ -36,6 +36,8 @@ p.add_argument('--w_rev_dense', type=float, default=0.0, help='dense review<->tr
 p.add_argument('--w_time', type=float, default=0.3, help='median review-date proximity weight')
 p.add_argument('--w_near', type=float, default=0.3, help='nearest review-date proximity weight')
 p.add_argument('--cross', nargs='*', default=[], help='cross-encoder score npz files from cross_rerank.py')
+p.add_argument('--attn', nargs='*', default=[], help='attention-reranker score files from attn_feat.py (val+test), '
+               'added as one more fused signal')
 p.add_argument('--cands_tag', default='', help='suffix for saved candidate files, e.g. _top100 -> val_cands_top100.npz')
 p.add_argument('--save_union', default='',
                help='write the whole candidate union + final fused score (input of attn_rerank.py)')
@@ -175,6 +177,29 @@ if cross_rows:
     names.append('cross')
 
 
+def score_feature(files):
+    """per-candidate scores from npz files (split, qidx, cands, scores); missing candidates get row min - 1"""
+    rows = {}
+    for f in files:
+        z = np.load(f)
+        for sp, qi, cands_row, sc_row in zip(z['split'], z['qidx'], z['cands'], z['scores']):
+            rows.setdefault((str(sp), int(qi)), {}).update(zip(cands_row.tolist(), sc_row.tolist()))
+    X = np.zeros((nq, L), np.float32)
+    for r, key in enumerate(src):
+        d = rows.get((key[0], int(key[1])), {})
+        if d:
+            lo = min(d.values()) - 1.0
+            X[r] = [d.get(int(c), lo) for c in Cs[r]]
+    return X, np.mean([bool(rows.get((k[0], int(k[1])))) for k in src])
+
+
+if args.attn:
+    A_, cov = score_feature(args.attn)
+    print('attn coverage of rows', cov)
+    feats.append(zscore(A_))
+    names.append('attn')
+
+
 known_feats = []
 if args.known:
     def from_dict(lst):
@@ -233,7 +258,7 @@ if args.mode == 'val':
     for n, f in zip(names, feats):
         print(f'{n:30s} raw {recall(f):.4f}  inv-softmax {recall(inv_softmax(f, 0.8, 1.0)):.4f}')
     import itertools
-    steps = np.arange(0, 1.01, 0.1 if len(feats) <= 3 else 0.2)
+    steps = np.arange(0, 1.01, 0.1 if len(feats) <= 4 else 0.2)
     grid_w = [list(w) + [round(1 - sum(w), 2)] for w in itertools.product(steps, repeat=len(feats) - 1)
               if sum(w) <= 1.0 + 1e-9]
     # 1) weights with a default inverted-softmax setting, 2) then (a, t) for the best weights

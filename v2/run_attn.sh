@@ -5,6 +5,7 @@
 #   STEP=a1 bash v2/run_attn.sh    # GPU: cross-encoder on val top-100 instead of top-50 (reuses the top-50 scores)
 #   STEP=dense bash v2/run_attn.sh # GPU ~1.2 h: re-train dense_val with weight saving (old runs saved only embeddings)
 #   STEP=a3 bash v2/run_attn.sh    # GPU: token features + attention reranker (5-fold on val) + cross on its top-50
+#   STEP=a3x bash v2/run_attn.sh   # CPU, after a3: also use the reranker score as a 4th fused signal (val)
 # Every step skips files that already exist, so it can be re-run after a stop. Never run two GPU jobs at once.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -51,4 +52,13 @@ if [ "$STEP" = a3 ]; then
   python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_attn_$TAG.npz $O/test_cross.npz \
     --params $O/fuse_params_final_attn_$TAG.json | tee $O/a3_${TAG}_final.log
   python -c "import json;print('A3 final val R@10 with attention reranker top-50:', json.load(open('$O/fuse_params_final_attn_$TAG.json'))['val_recall10'])"
+fi
+
+if [ "$STEP" = a3x ]; then
+  # reranker score g (val: out-of-fold) as one more signal next to BM25 / dense / cross
+  python attn_feat.py --union $O/union_val.npz  --scores $O/attn_$TAG/val_scores.npz  --out $O/val_attn_$TAG.npz
+  python attn_feat.py --union $O/union_test.npz --scores $O/attn_$TAG/test_scores.npz --out $O/test_attn_$TAG.npz
+  python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_attn_$TAG.npz $O/test_cross.npz \
+    --attn $O/val_attn_$TAG.npz $O/test_attn_$TAG.npz --params $O/fuse_params_final_attn4_$TAG.json | tee $O/a3x_${TAG}.log
+  python -c "import json;p=json.load(open('$O/fuse_params_final_attn4_$TAG.json'));print('A3x final val R@10 (reranker top-50 + reranker score fused):', p['val_recall10'], p['names'], p['w'])"
 fi
