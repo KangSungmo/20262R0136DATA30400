@@ -42,10 +42,12 @@ The reranker trains only on val queries (the dense model saw the 18k split-train
 candidates are too easy); test is scored by the mean of the 5 fold models. Weights, AdamW state and
 RNG are saved per fold and epoch in `v2_outputs/attn_<tag>/`, and a stopped run resumes.
 
-## Running long jobs on SageMaker (terminal + keep-alive cell)
+## Running long jobs on SageMaker (terminal only)
 
 Terminal: `bash v2/job.sh NAME python script.py ...` (add `STOP=1` in front to stop the instance when it succeeds).
-Notebook (any kernel), one cell kept running while jobs run, so the 60-min idle stop never fires:
+job.sh also runs `keepalive.py`, which keeps a Jupyter kernel (session `keepalive_job.ipynb`) busy while any
+job.sh job runs, so the 60-min idle stop never fires; check for `KEEPALIVE OK` in its output. If it prints
+`KEEPALIVE FAILED`, run the same loop in a notebook cell instead:
 ```
 import time, subprocess
 while subprocess.run("pgrep -f '[j]ob.sh'", shell=True).returncode == 0:
