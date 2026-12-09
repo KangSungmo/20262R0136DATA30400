@@ -27,6 +27,10 @@ p.add_argument('--params', default=os.path.join(OUT_DIR, 'fuse_params.json'))
 p.add_argument('--out', default='')
 p.add_argument('--save_cands', type=int, default=0, help='save top-N fused candidates for reranking')
 p.add_argument('--pseudo_out', default='', help='write confident test pairs (test mode)')
+p.add_argument('--pl_diag', type=int, default=0, help='val: print top-1 calibration + lock (hard assignment) simulation')
+p.add_argument('--lock_frac', type=float, default=0.0,
+               help='test: lock this fraction of queries (mutual top-1, largest margin) and demote their items '
+                    'for all other test queries (diagnostic; 0 = off)')
 p.add_argument('--exclude_train', type=int, default=int(os.environ.get('EXCLUDE_TRAIN', 0)),
                help='1 = drop train products from candidates. Kaggle showed test products DO overlap train, so default 0')
 p.add_argument('--known', type=int, default=0,
@@ -246,6 +250,40 @@ def recall(score):
 USE_KNOWN = [args.mode == 'test']  # val products never have train reviews: tune base weights without them
 
 
+def top1_stats(sc, rows):
+    # sc: (nq, L) score with -inf on invalid. rows: row indices forming one 1:1 population.
+    S = sc[rows]
+    o = np.argsort(-S, 1)[:, :2]
+    v = np.take_along_axis(S, o, 1)
+    top1 = Cs[rows][np.arange(len(rows)), o[:, 0]]
+    margin = v[:, 0] - v[:, 1]
+    best = {}
+    for r, (it, s1) in enumerate(zip(top1, v[:, 0])):
+        if it not in best or s1 > best[it][0]:
+            best[it] = (s1, r)
+    mutual = np.array([best[it][1] == r for r, it in enumerate(top1)])
+    return top1, margin, mutual
+
+
+def lock(sc, rows, frac):
+    # Greedy hard assignment: the frac*len(rows) mutual-top-1 queries with the largest margin keep their
+    # ranking; their top-1 items are pushed to the bottom (-inf) for every other row in the population.
+    rows = np.asarray(rows)
+    top1, margin, mutual = top1_stats(sc, rows)
+    n = int(round(frac * len(rows)))
+    cand = np.where(mutual)[0]
+    chosen = cand[np.argsort(-margin[cand])][:n]
+    owner = np.full(N, -1)
+    owner[top1[chosen]] = rows[chosen]
+    out = sc.copy()
+    sub = Cs[rows]
+    hit = (owner[sub] >= 0) & (owner[sub] != rows[:, None]) & valid[rows]
+    blk = out[rows]
+    blk[hit] = -np.inf
+    out[rows] = blk
+    return out, len(chosen), float(np.mean(hit.any(1)))
+
+
 def fused(w):
     base = zscore(sum(wi * f for wi, f in zip(w, feats)))
     if known_feats and USE_KNOWN[0]:
@@ -288,6 +326,27 @@ if args.mode == 'val':
         json.dump(dict(ks=ks, recall=[float(np.mean(inu & (rank < k))) for k in ks], union=float(inu.mean()),
                        gold_rank=np.where(inu, rank, -1).tolist()),
                   open(os.path.join(OUT_DIR, 'funnel_val%s.json' % args.cands_tag), 'w'))
+    if args.pl_diag:
+        # How trustworthy is a top-1 pseudo-label, and does hard assignment help? (val rows only: test golds may
+        # coincide with val golds, so the 1:1 population is val alone)
+        sc = np.where(valid, inv_softmax(F_, best[1]['a'], best[1]['t']), -np.inf)
+        vr = np.arange(n_eval)
+        top1, margin, mutual = top1_stats(sc, vr)
+        ok = top1 == gold
+        print('PL top-1 precision all %.4f | mutual %.4f (%.1f%% of queries) | non-mutual %.4f'
+              % (ok.mean(), ok[mutual].mean(), 100 * mutual.mean(), ok[~mutual].mean()))
+        order = np.argsort(-margin)
+        for q in [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0]:
+            k = max(1, int(q * n_eval))
+            sel = order[:k]
+            ms = sel[mutual[sel]]
+            print('PL top %3d%% by margin: precision %.4f | mutual-only precision %.4f (n=%d)'
+                  % (100 * q, ok[sel].mean(), ok[ms].mean() if len(ms) else float('nan'), len(ms)))
+        base10 = recall(sc)
+        for fr in [0.1, 0.2, 0.3, 0.4, 0.5]:
+            sc2, nl, aff = lock(sc, vr, fr)
+            print('PL lock frac %.1f: locked %d, rows touched %.3f, val R@10 %.4f -> %.4f'
+                  % (fr, nl, aff, base10, recall(sc2)))
     if known_feats:
         USE_KNOWN[0] = True
         print('val with known-review features (cost on queries whose product has no train reviews):',
@@ -312,6 +371,10 @@ if args.mode == 'val':
 else:
     P = json.load(open(args.params))
     final = inv_softmax(fused(P['w']), P['a'], P['t'])
+    if args.lock_frac > 0:
+        _, m_, mu_ = top1_stats(np.where(valid, final, -np.inf), np.arange(nq))
+        final, nl, aff = lock(np.where(valid, final, -np.inf), np.arange(nq), args.lock_frac)
+        print('PL test lock frac %.2f: mutual %.3f, locked %d, rows touched %.3f' % (args.lock_frac, mu_.mean(), nl, aff))
     t10 = top10(final)
     out = args.out or os.path.join(OUT_DIR, 'submission.csv')
     with open(out, 'w', newline='') as f:
