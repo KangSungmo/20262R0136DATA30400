@@ -9,7 +9,7 @@ O=${OUT_DIR:-../v2_outputs}
 CROSS_CKPT=${CROSS_CKPT:-$O/cross_epoch02_weights.pt}
 K=${K:-30}
 # VAL_CANDS: the val top-50 the cross-encoder sees. Default = main fused top-50. After B1 (boundary reranker) wins:
-#   VAL_CANDS=$O/val_cands_attn_b1.npz VT=_b1 K=50 bash v2/job.sh moe_b1 bash run_moe.sh
+#   VAL_CANDS=$O/val_cands_attn_b1m.npz VT=_b1m K=50 bash v2/job.sh moe_b1 bash run_moe.sh
 # (train lists stay fused top-K: the reranker was trained on those train queries, its train ranking is contaminated;
 #  the train vectors and gate are reused, only the val vectors are new; heads are retrained in minutes)
 VAL_CANDS=${VAL_CANDS:-$O/val_cross.npz}
