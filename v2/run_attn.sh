@@ -8,6 +8,9 @@
 #   STEP=a3x bash v2/run_attn.sh   # CPU, after a3: also use the reranker score as a 4th fused signal (val)
 #   STEP=a4 TAG=a4 bash v2/run_attn.sh  # GPU ~1 h: ONE reranker trained on the 18k split-train queries (standalone
 #                                       # score, notebook negatives), evaluated on all of val, + 4th fused signal
+#   STEP=b1 TAG=b1 bash v2/run_attn.sh  # GPU ~40 min (after a4: reuses union_train + its features): reranker trained
+#                                       # with the top-50 BOUNDARY loss (residual on fused, g bounded), then cross on its
+#                                       # val top-50 (new pairs only) and the final val fuse. Val only; test cross later.
 # Every step skips files that already exist, so it can be re-run after a stop. Never run two GPU jobs at once.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -83,4 +86,18 @@ if [ "$STEP" = a4 ]; then
     --attn $O/val_attn_$TAG.npz $O/test_attn_$TAG.npz --funnel 1 --cands_tag _attn4m_$TAG --params $O/fuse_params_final_attn4m_$TAG.json \
     | tee $O/a4x_${TAG}.log
   python -c "import json;p=json.load(open('$O/fuse_params_final_attn4m_$TAG.json'));print('A4 final val R@10 (main top-50 cross + reranker score fused):', p['val_recall10'], p['names'], p['w'], '| main 0.731')"
+fi
+
+if [ "$STEP" = b1 ]; then
+  [ -f $O/attn_feats/union_train_qtok.npy ] || { echo "run STEP=a4 first (union_train + its features)"; exit 1; }
+  python attn_rerank.py --val_union $O/union_val.npz --test_union $O/union_test.npz --train_union $O/union_train.npz \
+    --feats $O/attn_feats --tag $TAG --folds 1 --epochs 3 --lr 3e-4 --loss topk --topk_k 50 --gmax 2.0 --bs 4 \
+    ${ATTN_ARGS:-} | tee -a $O/b1_$TAG.log
+  # did more golds get into the top-50 the cross-encoder sees? (base = fused BM25+dense: @50 .875)
+  REUSE=$O/val_cross.npz; [ -f $O/val_cross_top100.npz ] && REUSE=$O/val_cross_top100.npz
+  [ -f $O/val_cross_attn_$TAG.npz ] || python cross_rerank.py --cands $O/val_cands_attn_$TAG.npz --topn 50 $CK \
+    --reuse $REUSE --out $O/val_cross_attn_$TAG.npz
+  python fuse.py --mode val --dense $O/dense_val.npz --cross $O/val_cross_attn_$TAG.npz $O/test_cross.npz \
+    --cands_tag _b1_$TAG --params $O/fuse_params_final_attn_$TAG.json | tee $O/b1_${TAG}_final.log
+  python -c "import json;print('B1 final val R@10 (cross on boundary-reranker top-50):', json.load(open('$O/fuse_params_final_attn_$TAG.json'))['val_recall10'], '| main 0.731 | A1 top-100 0.7355')"
 fi

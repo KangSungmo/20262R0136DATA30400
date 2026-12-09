@@ -59,7 +59,16 @@ p.add_argument('--standalone', type=int, default=0, help='1: score = g alone (no
 p.add_argument('--neg', default='fused', choices=['fused', 'notebook'],
                help="fused: --hard hardest + --rand random of the fused top-K; notebook: 8 negatives as in Alex's "
                     'notebook = 4 hardest fused, 2 strata (ranks 5-50, 51-K), 1 random product, 1 same-category product')
+p.add_argument('--loss', default='ce', choices=['ce', 'topk'],
+               help='ce: listwise CE over the sampled group; topk: put the gold above the --topk_k-th negative of the '
+                    'whole fused top-K (boundary loss, residual only) + --topk_lambda x CE')
+p.add_argument('--topk_k', type=int, default=50, help='boundary rank (cross-encoder sees the top-50)')
+p.add_argument('--topk_win', type=int, default=8, help='negatives ranked k-win..k+win-1 form the boundary set')
+p.add_argument('--topk_T', type=float, default=1.0, help='temperature of the boundary softplus')
+p.add_argument('--topk_lambda', type=float, default=0.5, help='weight of the listwise CE term in --loss topk')
 args = p.parse_args()
+if args.loss == 'topk' and (args.standalone or args.neg != 'fused'):
+    p.error('--loss topk ranks the fused top-K with base + g: use --standalone 0 --neg fused')
 if args.neg == 'notebook' and not args.standalone:
     p.error('--neg notebook picks products outside the fused top-K (no base score): use --standalone 1')
 set_seed(args.seed)
@@ -256,6 +265,18 @@ def make_group(u, r, rng):
     return np.array(out[:9]), np.zeros(9, np.float32)
 
 
+def make_group_topk(u, r, s_all, rng):
+    """boundary group from the CURRENT ranking (base + g of the whole top-K, no grad):
+    [gold, --hard hardest negatives, boundary negatives (ranks k-win..k+win-1), --rand random rest] -> (pick idx, nW)"""
+    gp = u['gpos'][r]
+    neg = [int(k) for k in np.argsort(-s_all, kind='stable') if k != gp and u['topk_valid'][r, k]]
+    k0, k1 = max(args.topk_k - args.topk_win, args.hard), args.topk_k + args.topk_win
+    W = neg[k0:k1]
+    rest = [x for x in neg[args.hard:] if x not in set(W)]
+    pick = [gp] + W + neg[:args.hard] + rng.sample(rest, min(args.rand, len(rest)))
+    return np.array(pick), len(W)
+
+
 rng_f = np.random.default_rng(args.seed)
 fold_of = rng_f.permutation(nval) % args.folds
 oof = np.zeros((args.epochs, nval, args.rerank_k), np.float32)
@@ -300,17 +321,36 @@ for f in range(args.folds):
         random.shuffle(batches)
         t0, run = time.time(), []
         for u_, rows in batches:
-            grp = [make_group(u_, r, rng) for r in rows]
-            cand = np.stack([x[0] for x in grp])                                     # [B, G], col 0 = gold
-            base = torch.from_numpy(np.stack([x[1] for x in grp]).astype(np.float32)).to(dev)
+            if args.loss == 'topk':
+                # current ranking of the whole top-K (no grad) -> where is the top-k boundary for each query
+                model.eval()
+                with torch.no_grad():
+                    g_all = score_rows(model, u_, rows, u_['topk'][rows]).cpu().numpy()
+                model.train()
+                s_all = np.where(u_['topk_valid'][rows], u_['topk_base'][rows] + g_all, -np.inf)
+                grp = [make_group_topk(u_, r, s_all[i], rng) for i, r in enumerate(rows)]
+                G_ = min(len(x[0]) for x in grp)  # equal width (a query with few candidates shortens the batch)
+                pick = np.stack([x[0][:G_] for x in grp])
+                nW = min(x[1] for x in grp)
+                cand = np.take_along_axis(u_['topk'][rows], pick, 1)
+                base = torch.from_numpy(np.take_along_axis(u_['topk_base'][rows], pick, 1)).to(dev)
+            else:
+                grp = [make_group(u_, r, rng) for r in rows]
+                cand = np.stack([x[0] for x in grp])                                 # [B, G], col 0 = gold
+                base = torch.from_numpy(np.stack([x[1] for x in grp]).astype(np.float32)).to(dev)
             if args.standalone:
                 base = torch.zeros_like(base)
             q, s = query_batch(u_, rows)
             dk, dm = doc_batch(torch.from_numpy(cand.astype(np.int64)).to(dev))
             with torch.autocast(device_type=dev, dtype=amp, enabled=amp != torch.float32):
                 g, _ = model(q, s, dk, dm)
-            logits = (base + g.float()) / args.temp
+            sc = base + g.float()
+            logits = sc / args.temp
             loss = F.cross_entropy(logits, torch.zeros(len(rows), dtype=torch.long, device=dev))
+            if args.loss == 'topk':
+                # boundary: gold above the mean score of the negatives around rank k (smooth "gold in top-k")
+                thr = sc[:, 1:1 + nW].mean(1) if nW else sc[:, 1:].max(1).values
+                loss = F.softplus((thr - sc[:, 0]) / args.topk_T).mean() + args.topk_lambda * loss
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
