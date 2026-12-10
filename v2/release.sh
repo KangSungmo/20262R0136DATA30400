@@ -47,7 +47,7 @@ PY
   [ -f "$O/ce_r2/weights.pt" ] && cp "$O/ce_r2/weights.pt" "$P/ce_r2.pt"
   # small files: fusion params and run manifests (configs, seeds, library versions) -> also go to git (v2/params/)
   mkdir -p "$P/params" "$P/manifests"
-  for f in fuse_params_rr01_stage1.json fuse_params_final_rr01.json; do [ -f "$O/$f" ] && cp "$O/$f" "$P/params/"; done
+  for f in fuse_params_rr01_stage1.json fuse_params_final.json fuse_params_final_rr01.json; do [ -f "$O/$f" ] && cp "$O/$f" "$P/params/"; done
   cp "$O"/*_manifest.json "$P/manifests/" 2>/dev/null || true
   [ -f "$O/ce_r2/negs.npz" ] && cp "$O/ce_r2/negs.npz" "$P/ce_r2_negs.npz"
   (cd "$P" && sha256sum *.tar *.npz *.pt > SHA256SUMS)

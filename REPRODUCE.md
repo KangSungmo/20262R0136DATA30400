@@ -62,7 +62,7 @@ What `predict.sh` does (each step is skipped if its output exists, so a stopped 
 |---|---|---|---|
 | 1 | `bm25_retrieve.py` | BM25 (bm25s, k1 1.2, b 0.75, title x2 + store + features + description) top-400 | ~10 min CPU |
 | 2 | `dense_encode.py` | BE embeddings of the queries (catalog embeddings come from the release) | ~10 min |
-| 3 | `fuse.py` | z-score fusion BM25 + BE, inverted softmax over the query file, top-50 per query **[PENDING: date-aware cut]** | ~2 min CPU |
+| 3 | `fuse.py` + `era_rerank.py` (cut mode) | z-score fusion BM25 + BE, inverted softmax over the query file; the 50 CE candidates are picked inside the stage-1 top-100 with the review-date score added (`LAM_CUT=0.7`, `CUT_ERA=kde`, `POOL=100`; `LAM_CUT=0` = plain top-50) | ~5 min CPU |
 | 4 | `cross_rerank.py` | CE scores the 50 candidates of every query (resumable) | ~4.7 h |
 | 5 | `fuse.py` | final fusion BM25 + BE + CE, inverted softmax | ~2 min CPU |
 | 6 | `era_rerank.py` | review-date rerank of the top-50 (`--known 1 --known_feat kde --lam 1.0 --lam_known 1.0`) | ~5 min CPU |
@@ -73,10 +73,10 @@ Notes for a new query file:
   (2k val + 19,858 test) in the population. **[PENDING: R@10 vs. population size measurement]**
 * The era step reads each review's `timestamp` and fits a small TF-IDF ridge on the train review dates
   (deterministic, ~1 min). It also uses the actual review dates of the 20k train products.
-* Rehearsal of the grading situation on the 2k val queries (unseen products):
-  `python v2/rehearse_val.py --make v2_outputs/val_as_queries.json`, run `predict.sh` with
-  `QUERIES=$PWD/v2_outputs/val_as_queries.json ERA_ARGS="--known 1 --known_feat kde --lam 1.0 --lam_known 1.0 --holdout_val 1"`,
-  then `python v2/rehearse_val.py --score v2_outputs/pred_val_as_queries/submission.csv`.
+* Any number of reviews per query works; a review without `timestamp` simply gets no date adjustment.
+* Rehearsal of the grading situation: `bash v2/run_rehearsal.sh` (GPU ~30 min) writes the 2k val queries
+  (products unseen in training) as a stand-alone query file, runs `predict.sh` on it with `HOLDOUT_VAL=1`
+  (val products' review dates are not used) and prints `REHEARSAL ... R@10` lines.
 
 ## 3. Training from scratch
 
