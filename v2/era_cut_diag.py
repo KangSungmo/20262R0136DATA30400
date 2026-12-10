@@ -31,6 +31,7 @@ p.add_argument('--lam_era', type=float, default=1.0, help='weight of the era LLR
 p.add_argument('--kde_b', type=float, default=1.0)
 p.add_argument('--lams', default='0,0.2,0.3,0.5,0.7,1.0,1.5,2.0')
 p.add_argument('--ks', default='50,40,30')
+p.add_argument('--seen_sim', type=int, default=1, help='also simulate golds that ARE train products (see SEEN section)')
 args = p.parse_args()
 
 need = [os.path.join(OUT_DIR, 'bm25_topk.npz'), args.dense, args.cross_val, args.cross_test, args.stage1_params,
@@ -167,9 +168,11 @@ ERA = np.where(np.isnan(known_all[Cv][:, :, 0]), L_pred, L_known)               
 fold = np.random.default_rng(0).permutation(n_eval) % 2
 
 
-def evaluate(keep):
+def evaluate(keep, era=None):
     """keep: (n_eval, L) bool, the candidates of each val query that get a cross score.
+    era: era LLR matrix used by the last rerank (default: the 5-date val matrix ERA).
     Returns hits of (final fuse) and (final fuse + era rerank of its top-50), as in the pipeline."""
+    era = ERA if era is None else era
     h_ = has.copy(); h_[:n_eval] = keep & hv
     lo = np.where(h_, cr_raw, np.inf).min(1, keepdims=True) - 1.0
     f_cr = zscore(np.where(h_, cr_raw, np.where(np.isfinite(lo), lo, 0.0)))
@@ -178,7 +181,7 @@ def evaluate(keep):
     Ck = np.take_along_axis(Cv, o, 1); Bk = np.take_along_axis(F, o, 1)
     Z = (Bk - Bk.mean(1, keepdims=True)) / (Bk.std(1, keepdims=True) + 1e-9)
     hit = lambda S_: (np.take_along_axis(Ck, np.argsort(-S_, 1)[:, :10], 1) == gold[:, None]).any(1)
-    return hit(Z), hit(Z + args.lam_era * np.take_along_axis(ERA, o, 1))
+    return hit(Z), hit(Z + args.lam_era * np.take_along_axis(era, o, 1))
 
 
 def cut(score, K, pool):
@@ -222,6 +225,60 @@ for K in [int(x) for x in args.ks.split(',')]:
     ci = np.percentile(d_[bs].mean(1), [2.5, 97.5]) * 100
     print(f'ERA_CUT_CV K={K}: lam_cut picked on the other half -> R@10 {cv.mean():.4f} vs current {b1.mean():.4f} '
           f'({d_.mean() * 100:+.2f}pt, 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}], won {int((cv & ~b1).sum())} lost {int((b1 & ~cv).sum())})')
+
+# ---------- SEEN-gold simulation ----------
+# On val the gold is never a train product, so the harsh known-date term (kde) can only reject WRONG candidates.
+# On the real test ~40% of the golds are train products: their own known dates then enter the cut, and a gold whose
+# train-review dates sit far from the query's dates could be cut away before the cross-encoder ever sees it.
+# Simulation (date side only; text scores unchanged): split each val query's five dates into 3 "query" dates and
+# 2 "known" dates of its gold (the real test has 5 known dates, so this is pessimistic for the kde).
+#   unseen3 : gold treated as unseen (predicted era), query has 3 dates     -> reference for the 3-date setting
+#   seen    : gold is a known product with the 2 held-out dates
+# Cut variants:  kde  = the adopted cut (known products use their dates in the cut)
+#                pred = the cut uses only the PREDICTED era for every product (known dates enter only the final rerank)
+if args.seen_sim:
+    perm = np.argsort(np.random.default_rng(7).random(Qd.shape), 1)
+    Qp = np.take_along_axis(Qd, perm, 1); Q3, G2 = Qp[:, :3], Qp[:, 3:]
+    lb = np.log(2 * b_rand)
+
+    def era_mats(Qdates, gold_known=None):
+        qm = np.median(Qdates, 1)[:, None]
+        g_ = pred[Cv] - qm
+        Lp = -np.abs(g_) / b_pred + np.abs(g_) / b_rand - np.log(b_pred / b_rand)
+        Lk = np.zeros(Cv.shape)
+        for st in range(0, n_eval, 256):
+            pr = np.abs(np.nan_to_num(known_all[Cv[st:st + 256]])[:, :, :, None] - Qdates[st:st + 256][:, None, None, :])
+            Lk[st:st + 256] = np.log(np.exp(-pr / args.kde_b).mean(2) / (2 * args.kde_b) + 1e-12).mean(2) + lb
+        E = np.where(np.isnan(known_all[Cv][:, :, 0]), Lp, Lk)
+        if gold_known is not None:
+            pg = np.abs(gold_known[:, :, None] - Qdates[:, None, :])                      # (n, known dates, query dates)
+            Lg = np.log(np.exp(-pg / args.kde_b).mean(1) / (2 * args.kde_b) + 1e-12).mean(1) + lb
+            E = np.where(gpos, Lg[:, None], E)
+        return E, Lp
+
+    E_u3, Lp3 = era_mats(Q3)
+    E_seen, _ = era_mats(Q3, G2)
+    ge = lambda E: np.array([E[q][gpos[q]][0] for q in np.where(in_union)[0]])
+    print(f'== SEEN simulation (3 query dates): gold era LLR  unseen(predicted) mean {ge(E_u3).mean():+.2f} | seen(2 known dates) '
+          f'mean {ge(E_seen).mean():+.2f}, share below -1: {(ge(E_seen) < -1).mean():.3f}, below -3: {(ge(E_seen) < -3).mean():.3f}')
+    base = {'unseen3': evaluate(base_keep, E_u3)[1], 'seen': evaluate(base_keep, E_seen)[1]}
+    print(f'SEEN_BASE no era in the cut: unseen3 R@10 {base["unseen3"].mean():.4f} | seen R@10 {base["seen"].mean():.4f} '
+          f'| 60/40 mix {0.6 * base["unseen3"].mean() + 0.4 * base["seen"].mean():.4f}')
+    for var in ('kde', 'pred'):
+        for lam in lams:
+            if lam == 0:
+                continue
+            out = {}
+            for mode, E in (('unseen3', E_u3), ('seen', E_seen)):
+                keep = cut(Z1 + lam * (E if var == 'kde' else Lp3), 50, pool100)
+                h = evaluate(keep, E)[1]
+                out[mode] = (h, (keep & gpos).any(1).mean())
+            du = (out['unseen3'][0].mean() - base['unseen3'].mean()) * 100
+            dsn = (out['seen'][0].mean() - base['seen'].mean()) * 100
+            print(f'SEEN_CUT cut={var:4s} lam_cut={lam:<4}: unseen3 R@10 {out["unseen3"][0].mean():.4f} ({du:+.2f}pt, gold in 50 '
+                  f'{out["unseen3"][1]:.4f}) | seen R@10 {out["seen"][0].mean():.4f} ({dsn:+.2f}pt, gold in 50 {out["seen"][1]:.4f}, '
+                  f'won {int((out["seen"][0] & ~base["seen"]).sum())} lost {int((base["seen"] & ~out["seen"][0]).sum())}) '
+                  f'| 60/40 mix {0.6 * du + 0.4 * dsn:+.2f}pt')
 
 # ---------- how far could a cut over the whole union go? (recall only: those pairs have no cross score) ----------
 top200 = Vv & (r1 < 200)
