@@ -20,6 +20,8 @@ p.add_argument('--hard_cache', default=os.path.join(ROOT, 'data304_outputs', 'mo
                                                     'train_hard_cache'))
 p.add_argument('--epochs_seen', type=int, nargs='*', default=[1, 2], help='notebook epochs inside the ckpt')
 p.add_argument('--boot', type=int, default=300)
+p.add_argument('--val', default='', help='also run the generalization check on these never-trained val queries, '
+               'e.g. ../v2_outputs/val_cross_vec.npz (v2 fused top-50 + CE scores)')
 args = p.parse_args()
 
 cat, train, _ = load_all()
@@ -105,6 +107,10 @@ for ep in args.epochs_seen:
         category = TRAIN_CATEGORY.get(gold, cat_path(r))
         orig[i].update(sample_original_negatives(gold, h, category, rng))
 
+HARD_ALL = set(hard.ravel().tolist())  # items used as a hard negative for at least one train query
+GOLD_ITEMS = {ITEM_TO_IDX[r['item_id']] for r in TRAIN}  # items the CE was trained on as POSITIVES
+print(f'items used as hard negatives somewhere: {len(HARD_ALL)} | train gold items: {len(GOLD_ITEMS)}')
+
 # ---- CE scores on the v2 fused top-50 of the same queries ----
 z = np.load(args.cross)
 assert z['done'].all()
@@ -122,20 +128,22 @@ for r in range(len(C)):
     hs, os_ = set(hard[i].tolist()), orig[i]
     for k in range(L):
         d = int(C[r, k])
-        kind[r, k] = -1 if Y[r, k] else (1 if d in hs else (2 if d in os_ else 0))
+        kind[r, k] = -1 if Y[r, k] else (1 if d in hs else (2 if d in os_ else
+                     (4 if d in GOLD_ITEMS else (3 if d in HARD_ALL else 0))))
 sg = np.where(Y, S, -np.inf).max(1)
 win = S > sg[:, None]
 rows = np.where(has)[0]
 bands = [(0, 5), (5, 10), (10, 20), (20, 30), (30, L)]
-names = {0: 'unseen', 1: 'seen hard', 2: 'seen orig'}
+names = {0: 'unseen', 1: 'seen hard', 2: 'seen orig', 3: 'hard of other q', 4: 'train gold item'}
 print('\nnegatives in the v2 fused top-%d of train queries: unseen %d | seen hard %d | seen orig %d' % (
     L, (kind[rows] == 0).sum(), (kind[rows] == 1).sum(), (kind[rows] == 2).sum()))
 print('share of the 4 hard negatives that appear in the v2 top-%d: %.3f' % (L, (kind[rows] == 1).sum() / (4 * len(rows))))
 print('\nP(negative beats the gold) by v2 fused-rank band  [n]')
-print('  band     ' + ''.join(f'{names[t]:>22}' for t in (0, 1, 2)))
+KINDS = (0, 1, 2, 3, 4)
+print('  band     ' + ''.join(f'{names[t]:>22}' for t in KINDS))
 for a, b in bands:
     cells = []
-    for t in (0, 1, 2):
+    for t in KINDS:
         m = kind[rows, a:b] == t
         n = int(m.sum())
         cells.append(f'{(win[rows, a:b][m].mean() if n else float("nan")):10.4f} [{n:7d}]')
@@ -154,7 +162,7 @@ def band_diff(rs, t):  # rank-band-matched difference: sum_b w_b (p_unseen_b - p
 
 
 rng = np.random.default_rng(0)
-for t in (1, 2):
+for t in (1, 2, 3, 4):
     d = band_diff(rows, t)
     bs = [band_diff(rng.choice(rows, len(rows)), t) for _ in range(args.boot)]
     print(f'\nband-matched P(win | unseen) - P(win | {names[t]}): {d:+.4f}  CI95 [{np.percentile(bs, 2.5):+.4f}, '
@@ -166,6 +174,29 @@ lost = rows[r_g[rows] >= 10]
 top10 = np.argsort(-S[lost], 1)[:, :10]
 k10 = np.take_along_axis(kind[lost], top10, 1)
 print(f'\nqueries with the gold outside the CE top-10 (gold in list): {len(lost)}')
-print('  their CE top-10 negatives: unseen %.3f | seen hard %.3f | seen orig %.3f' % tuple(
-    (k10 == t).mean() for t in (0, 1, 2)))
+print('  their CE top-10 negatives: ' + ' | '.join(f'{names[t]} {(k10 == t).mean():.3f}' for t in KINDS))
+if args.val:
+    zv = np.load(args.val)
+    qv, Cv, Sv = zv['qidx'].astype(np.int64), zv['cands'], zv['scores'].astype(np.float32)
+    assert not set(qv.tolist()) & set(pos_of), 'val file contains split-train queries'
+    gv = np.array([ITEM_TO_IDX[train[q]['item_id']] for q in qv])
+    Yv = Cv == gv[:, None]
+    kv = np.where(Yv, -1, np.where(np.isin(Cv, list(GOLD_ITEMS)), 4, np.where(np.isin(Cv, list(HARD_ALL)), 3, 0)))
+    sgv = np.where(Yv, Sv, -np.inf).max(1)
+    kind, win, rows = kv.astype(np.int8), Sv > sgv[:, None], np.where(Yv.any(1))[0]
+    print(f'\n==== VAL (never trained) {len(rows)} queries with gold in list: is the training effect item-level, i.e. '
+          f'does it carry over to NEW queries?')
+    print('  band     ' + ''.join(f'{names[t]:>22}' for t in (0, 3, 4)))
+    for a, b in bands:
+        cells = []
+        for t in (0, 3, 4):
+            m = kind[rows, a:b] == t
+            n = int(m.sum())
+            cells.append(f'{(win[rows, a:b][m].mean() if n else float("nan")):10.4f} [{n:7d}]')
+        print(f'  {a + 1:2d}-{b:<3d}  ' + ''.join(f'{c:>22}' for c in cells))
+    for t in (3, 4):
+        d = band_diff(rows, t)
+        bs = [band_diff(rng.choice(rows, len(rows)), t) for _ in range(args.boot)]
+        print(f'VAL band-matched P(win | unseen) - P(win | {names[t]}): {d:+.4f}  CI95 [{np.percentile(bs, 2.5):+.4f}, '
+              f'{np.percentile(bs, 97.5):+.4f}]')
 print('CE_SEEN_DIAG DONE')
