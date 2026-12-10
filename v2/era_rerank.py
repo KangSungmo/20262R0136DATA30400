@@ -28,6 +28,14 @@ p.add_argument('--known_feat', default='median', choices=['median', 'kde'],
                     'kernel density of the product\'s five train-review dates (uses all dates, not only the medians)')
 p.add_argument('--kde_b', type=float, default=1.0, help='kernel width (years) of --known_feat kde')
 p.add_argument('--out', default='')
+p.add_argument('--cut_out', default='', help='CUT MODE (before the cross-encoder): --union is the STAGE-1 union; take its '
+               'top --pool, re-score by z(stage-1) + --lam_cut * era, write the top --topk as a candidate file for '
+               'cross_rerank.py and stop. lam_cut 0 = plain stage-1 top-K')
+p.add_argument('--pool', type=int, default=100)
+p.add_argument('--cut_era', default='kde', choices=['kde', 'pred'], help='cut mode: kde = known train-review dates for '
+               'train products (as in the rerank); pred = predicted era for EVERY product (a train product whose '
+               'known dates are far from the query can then not be cut before the cross-encoder sees it)')
+p.add_argument('--lam_cut', type=float, default=0.7)
 p.add_argument('--holdout_val', type=int, default=0, help='test mode: 1 = learn nothing from the 2k val products '
                '(use when the query file IS the val split, i.e. the rehearsal), so their review dates stay unseen')
 p.add_argument('--queries', default='', help='test mode: query json to use instead of test_queries.json '
@@ -50,7 +58,20 @@ N = len(cat)
 item_index = {c['item_id']: i for i, c in enumerate(cat)}
 tr_ids, va_ids = load_split()
 year = lambda q: np.array([r['timestamp'] for r in q['reviews']], np.float64) / 864e5 / 365.25 + 1970
-TS_tr = np.stack([year(q) for q in train]); TS_te = np.stack([year(q) for q in test])
+TS_tr = np.stack([year(q) for q in train])
+
+
+def date_matrix(Q):
+    """(n, max reviews) review years, NaN-padded: a new query file may have any number of reviews / missing timestamps"""
+    rows = [np.array([r.get('timestamp', np.nan) if r.get('timestamp') is not None else np.nan for r in q['reviews']],
+                     np.float64) / 864e5 / 365.25 + 1970 for q in Q]
+    M = np.full((len(rows), max(1, max(len(r) for r in rows))), np.nan)
+    for i, r in enumerate(rows):
+        M[i, :len(r)] = r
+    return M
+
+
+TS_te = date_matrix(test)
 q_item = np.array([item_index[q['item_id']] for q in train])
 # products whose reviews we may learn from: split-train in val mode (val products stay unseen), all train in test mode
 fit = np.array([(args.mode == 'test' and not args.holdout_val) or q['query_id'] in tr_ids for q in train])
@@ -108,24 +129,51 @@ np.savez(args.era_out + f'_{args.mode}.npz', pred=pred.astype(np.float32), known
 U = np.load(args.union)
 C, valid, base, qidx = U['cands'], U['valid'], U['base'], U['qidx']
 sc = np.where(valid, base, -np.inf)
-K = args.topk
+K = args.pool if args.cut_out else args.topk
 o = np.argsort(-sc, 1)[:, :K]
 Ck = np.take_along_axis(C, o, 1); Bk = np.take_along_axis(sc, o, 1)
 Z = (Bk - Bk.mean(1, keepdims=True)) / (Bk.std(1, keepdims=True) + 1e-9)
-q_med = np.median(TS_tr[qidx] if args.mode == 'val' else TS_te[qidx], 1)[:, None]
+Qd = TS_tr[qidx] if args.mode == 'val' else TS_te[qidx]                # (n, m) query review dates, NaN = missing
+no_date = np.isnan(Qd).all(1)
+if no_date.any():
+    print(f'ERA: {int(no_date.sum())} queries have no review date -> no era adjustment for them')
+import warnings
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore', RuntimeWarning)
+    q_med = np.nanmedian(Qd, 1)[:, None]
 llr = lambda gap, b: -np.abs(gap) / b + np.abs(gap) / b_rand - np.log(b / b_rand)
-L_pred = llr(pred[Ck] - q_med, b_pred)
+L_pred = np.nan_to_num(llr(pred[Ck] - q_med, b_pred), nan=0.0)
 kn = ~np.isnan(known_date[Ck])
 lam_known = args.lam if args.lam_known < 0 else args.lam_known
 if args.known_feat == 'median':
-    L_known = llr(np.nan_to_num(known_date[Ck]) - q_med, b_known)
+    L_known = np.nan_to_num(llr(np.nan_to_num(known_date[Ck]) - q_med, b_known), nan=0.0)
 else:
-    Qd = TS_tr[qidx] if args.mode == 'val' else TS_te[qidx]            # (n, 5) query review dates
     L_known = np.zeros(Ck.shape)
     for st in range(0, len(Ck), 512):
-        pair = np.abs(np.nan_to_num(known_all[Ck[st:st + 512]])[:, :, :, None] - Qd[st:st + 512][:, None, None, :])
-        L_known[st:st + 512] = np.log(np.exp(-pair / args.kde_b).mean(2) / (2 * args.kde_b) + 1e-12).mean(2) \
-            + np.log(2 * b_rand)
+        q_ = Qd[st:st + 512]
+        pair = np.abs(np.nan_to_num(known_all[Ck[st:st + 512]])[:, :, :, None] - np.nan_to_num(q_)[:, None, None, :])
+        ll = np.log(np.exp(-pair / args.kde_b).mean(2) / (2 * args.kde_b) + 1e-12)       # (b, K, m)
+        w_ = (~np.isnan(q_))[:, None, :].astype(np.float64)                                # ignore missing query dates
+        L_known[st:st + 512] = (ll * w_).sum(2) / np.maximum(w_.sum(2), 1) + np.log(2 * b_rand)
+    L_known[no_date] = 0.0
+if args.cut_out:
+    assert args.known_feat == 'kde' or args.cut_era == 'pred', '--cut_era kde needs --known_feat kde'
+    assert np.isfinite(Bk).all(), 'a query has fewer than --pool candidates'
+    ERA = L_pred if args.cut_era == 'pred' else np.where(kn, L_known, L_pred)
+    oc = np.argsort(-(Z + args.lam_cut * ERA), 1)[:, :args.topk]
+    newc = np.take_along_axis(Ck, oc, 1)
+    plain = Ck[:, :args.topk]
+    changed = np.mean([len(set(a) - set(b)) for a, b in zip(newc.tolist(), plain.tolist())]) / args.topk
+    print(f'ERA_CUT pool {K} -> top-{args.topk}, lam_cut {args.lam_cut}, era source {args.cut_era}: {changed:.3f} of the candidates differ from the plain '
+          f'stage-1 top-{args.topk}; train products among them {np.take_along_axis(kn, oc, 1).mean():.3f} (plain {kn[:, :args.topk].mean():.3f})')
+    if 'gold' in U.files and (U['gold'] >= 0).any():
+        g_ = U['gold'][:, None]
+        print(f'ERA_CUT gold among the candidates: plain {(plain == g_).any(1).mean():.4f} -> era cut {(newc == g_).any(1).mean():.4f} '
+              f'(pool {(Ck == g_).any(1).mean():.4f})')
+    np.savez(args.cut_out, split=U['split'], qidx=qidx, cands=newc)
+    print('wrote', args.cut_out, newc.shape)
+    print('ERA_CUT DONE')
+    raise SystemExit(0)
 # L_mix is scaled so that a single --lam multiplies it: known items get lam_known, the others lam
 L_mix = np.where(kn, L_known * (lam_known / max(args.lam, 1e-9)), L_pred)
 print(f'ERA known-date term: {args.known_feat} (kde_b {args.kde_b}), lam_known {lam_known}, lam (predicted) {args.lam}')
