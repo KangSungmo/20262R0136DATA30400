@@ -31,6 +31,12 @@ p.add_argument('--exclude_train', type=int, default=int(os.environ.get('EXCLUDE_
                help='1 = drop train products from candidates. Kaggle showed test products DO overlap train, so default 0')
 p.add_argument('--known', type=int, default=0,
                help='1 = add known-review features for products that appear in train (rev_topk.npz needed)')
+p.add_argument('--known_split', type=float, default=0.0,
+               help='val only: review-split simulation of known products. This fraction of val queries puts 2 of its '
+                    '5 reviews into the known-review memory (as if the product were a train product); every val query '
+                    'uses its other 3 reviews for the known-review features. Then tunes w_rev/w_time/w_near. '
+                    'BM25 review match + dates only (no dense review match)')
+p.add_argument('--split_seed', type=int, default=0)
 p.add_argument('--w_rev', type=float, default=0.5, help='BM25 review<->train-review weight')
 p.add_argument('--w_rev_dense', type=float, default=0.0, help='dense review<->train-review weight')
 p.add_argument('--w_time', type=float, default=0.3, help='median review-date proximity weight')
@@ -51,6 +57,12 @@ p.add_argument('--gate_diag', type=int, default=0, help='val: per-query weight-s
 p.add_argument('--hits_out', default='', help='val: write per-query top-10 hits (in-sample best and CV) to this json')
 args = p.parse_args()
 
+if args.known_split:
+    if args.mode != 'val':
+        raise SystemExit('--known_split is a val simulation; use --known 1 with the tuned weights in test mode')
+    if args.w_rev_dense:
+        raise SystemExit('--known_split has no dense review match (needs new embeddings): pass --w_rev_dense 0')
+    args.known = 1
 cat, train, test = load_all()
 N = len(cat)
 ids = [c['item_id'] for c in cat]
@@ -115,7 +127,36 @@ if args.known:
             d.setdefault(it, v)
         rev_bm.append((d, float(ts[m][-1]) if m.any() else 0.0))
         cand[r].extend(list(d)[:50])
-    for d_ in dense:
+    KS = {}
+    if args.known_split:
+        import re as _re, bm25s, Stemmer
+        from common import clean
+        rng_ks = np.random.default_rng(args.split_seed)
+        perm = [rng_ks.permutation(5) for _ in range(n_eval)]
+        inM = rng_ks.random(n_eval) < args.known_split
+        assert all(len(train[i]['reviews']) == 5 for i in val_rows)
+        qtxt = [' '.join(clean(train[i]['reviews'][j]['text']) for j in pm[2:]) for i, pm in zip(val_rows, perm)]
+        mem_txt = [' '.join(clean(r_['text']) for r_ in train[j]['reviews']) for j in known_q]
+        mem_item = [int(q_item[j]) for j in known_q]
+        for r in np.where(inM)[0]:
+            i = val_rows[r]
+            mem_txt.append(' '.join(clean(train[i]['reviews'][j]['text']) for j in perm[r][:2]))
+            mem_item.append(int(gold[r]))
+        stem_ = Stemmer.Stemmer('english')
+        tok_ = lambda L_: bm25s.tokenize(L_, stopwords='en', stemmer=stem_, show_progress=False)
+        ret_ = bm25s.BM25(k1=1.2, b=0.75)
+        ret_.index(tok_(mem_txt), show_progress=False)
+        res_, sc_ = ret_.retrieve(tok_(qtxt), k=50, n_threads=os.cpu_count(), show_progress=False)
+        for r in range(n_eval):
+            d = {}
+            for j, v in zip(res_[r].tolist(), sc_[r].tolist()):
+                d.setdefault(mem_item[j], float(v))
+            rev_bm[r] = (d, float(sc_[r][-1]))
+            cand[r].extend(list(d)[:50])
+        KS = dict(perm=perm, inM=inM)
+        print(f'known_split: {inM.sum()} of {n_eval} val queries ({inM.mean():.3f}) have 2 reviews in memory; '
+              f'gold retrieved in their review top-50: {np.mean([int(gold[r]) in rev_bm[r][0] for r in np.where(inM)[0]]):.4f}')
+    for d_ in (dense if not args.known_split else []):
         TE = d_['train_emb'][known_q].astype(np.float32)
         Qall = np.stack([qemb(d_, s, i) for s, i in src]).astype(np.float32)
         for st in range(0, nq, 2048):
@@ -134,6 +175,12 @@ if args.known:
     for j in known_q:
         item_days[q_item[j]] = days(train[j])
     q_days = np.stack([days(train[i] if s == 'train' else test[i]) for s, i in src])
+    if args.known_split:
+        for r in range(n_eval):
+            i = val_rows[r]; pm = KS['perm'][r]; dd = days(train[i])
+            q_days[r, pm[:2]] = np.nan  # memory reviews are not part of the query side
+            if KS['inM'][r]:
+                item_days[int(gold[r])] = np.concatenate([dd[pm[:2]], [np.nan] * 3])
 L = max(len(set(c)) for c in cand)
 C = np.full((nq, L), -1, np.int64)
 for r in range(nq):
@@ -218,13 +265,15 @@ if args.known:
     if rev_dn and args.w_rev_dense:
         known_feats.append((args.w_rev_dense, zscore(from_dict(rev_dn))))
     tmed = np.full((nq, L), np.nan); tnear = np.full((nq, L), np.nan)
-    item_med = np.median(item_days, 1)                     # nan for products without train reviews
-    q_med = np.median(q_days, 1)
+    with np.errstate(all='ignore'):
+        import warnings; warnings.filterwarnings('ignore', category=RuntimeWarning)
+        item_med = np.nanmedian(item_days, 1)              # nan for products without train reviews
+        q_med = np.nanmedian(q_days, 1)
     tmed = -np.log1p(np.abs(item_med[Cs] - q_med[:, None]))
     for st in range(0, nq, 1024):
         A = item_days[Cs[st:st + 1024]]                     # (b, L, 5)
         B = q_days[st:st + 1024][:, None, None, :]          # (b, 1, 1, 5)
-        tnear[st:st + 1024] = -np.log1p(np.abs(A[..., None] - B).min(axis=(2, 3)))
+        tnear[st:st + 1024] = -np.log1p(np.nanmin(np.abs(A[..., None] - B), axis=(2, 3)))
     for w_, T in [(args.w_time, tmed), (args.w_near, tnear)]:
         lo = np.nanmin(np.where(valid, T, np.nan), 1, keepdims=True)  # unknown products get the row minimum
         T = np.nan_to_num(np.where(np.isnan(T), lo, T), nan=0.0)
@@ -308,6 +357,42 @@ if args.mode == 'val':
                   f'(in-half {b[0]:.4f}) | held-out half R@10 {h[fold == f].mean():.4f}')
         SEL[0] = np.arange(n_eval)
         print(f'CV2 held-out R@10 {oof.mean():.4f}  (in-sample best {best[0]:.4f})')
+    if args.known_split:
+        P0 = best[1]; inM = KS['inM']
+        kf = [f for _, f in known_feats]  # [rev BM25, median-date, nearest-date]
+        def kh(wr, wt, wn):
+            known_feats[:] = [(wr, kf[0]), (wt, kf[1]), (wn, kf[2])]
+            USE_KNOWN[0] = True
+            h = hits(inv_softmax(fused(P0['w']), P0['a'], P0['t']))
+            USE_KNOWN[0] = False
+            return h
+        h0 = hits(inv_softmax(fused(P0['w']), P0['a'], P0['t']))
+        print(f'== KNOWN-SPLIT tuning on top of best base (w {P0["w"]} a {P0["a"]} t {P0["t"]}); '
+              f'memory queries {inM.sum()} ({inM.mean():.2f})')
+        print(f'   no known feats : all {h0.mean():.4f} | memory q {h0[inM].mean():.4f} | other q {h0[~inM].mean():.4f}')
+        KH = {}
+        for wr in (0, 0.25, 0.5, 0.75, 1.0, 1.5):
+            for wt in (0, 0.15, 0.3, 0.5):
+                for wn in (0, 0.15, 0.3, 0.5):
+                    KH[(wr, wt, wn)] = kh(wr, wt, wn)
+        h_k = KH[(0.5, 0.3, 0.3)]
+        print(f'   Kaggle setting (rev .5 time .3 near .3, no dense rev): all {h_k.mean():.4f} | memory q {h_k[inM].mean():.4f} '
+              f'| other q {h_k[~inM].mean():.4f}')
+        top = sorted(KH, key=lambda k: -KH[k].mean())[:6]
+        for k in top:
+            h = KH[k]
+            print(f'   rev {k[0]} time {k[1]} near {k[2]}: all {h.mean():.4f} | memory q {h[inM].mean():.4f} | '
+                  f'other q {h[~inM].mean():.4f} | vs none won {int((h & ~h0).sum())} lost {int((h0 & ~h).sum())}')
+        fold = np.random.default_rng(1).permutation(n_eval) % 2
+        oof = np.zeros(n_eval, bool)
+        for f in (0, 1):
+            tr_ = fold != f
+            kb = max(KH, key=lambda k: KH[k][tr_].mean())
+            oof[fold == f] = KH[kb][fold == f]
+            print(f'   CV fold {f}: picked {kb} -> held-out {KH[kb][fold == f].mean():.4f} (none {h0[fold == f].mean():.4f})')
+        print(f'   KNOWN CV2 held-out R@10 {oof.mean():.4f} vs none {h0.mean():.4f} | memory q {oof[inM].mean():.4f} '
+              f'vs {h0[inM].mean():.4f} | other q {oof[~inM].mean():.4f} vs {h0[~inM].mean():.4f}')
+        best[1]['known_w'] = dict(zip(('w_rev', 'w_time', 'w_near'), top[0]))
     if args.gate_diag and 'cross' in names:
         # Can per-query weights help? Presets share the best (a, t); the gate picks one per query.
         a0, t0 = best[1]['a'], best[1]['t']
