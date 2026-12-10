@@ -100,6 +100,10 @@ variants = {
     'lambdarank_cat': dict(objective='lambdarank', feats=list(range(F))),
     'xendcg_cat': dict(objective='rank_xendcg', feats=list(range(F))),
     # without the already-fused scores: the model has to build the combination itself from the raw signals
+    # same three signals the linear fusion mixes, given to the trees: 3 raw scores only / x3 views (score, invs, rank)
+    'lambdarank_raw3': dict(objective='lambdarank', feats=[names.index(x) for x in ('bm25', 'dense', 'cross')]),
+    'lambdarank_raw9': dict(objective='lambdarank', feats=[names.index(x + v) for x in ('bm25', 'dense', 'cross')
+                                                           for v in ('', '_invs', '_rank')]),
     'lambdarank_raw_cat': dict(objective='lambdarank', feats=[i for i in range(F) if names[i] not in ('final', 'fused')]),
 }
 PARAMS = dict(learning_rate=0.03, num_leaves=15, min_data_in_leaf=100, feature_fraction=0.8, bagging_fraction=0.8,
