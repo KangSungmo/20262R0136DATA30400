@@ -7,7 +7,10 @@
 #   QUERIES=/abs/path/queries.json NAME=myrun CROSS_CKPT=/abs/path/cross_weights.pt bash v2/job.sh pred_myrun bash predict.sh
 #
 # Required env:  QUERIES, CROSS_CKPT
-# Optional env:  NAME (default: query file name)   DENSE_MODEL (saved bi-encoder dir)   DENSE_DOC (npz with that
+# Optional env:  CUT_ERA (kde|pred)   LAM_CUT (0.7; era-aware choice of the cross-encoder candidates inside the stage-1 top-100, 0 = plain
+#                top-N)   HOLDOUT_VAL (1 only when the query file is the val split)   CROSS_REUSE (earlier cross npz
+#                of the SAME query file: pairs scored there are copied)
+#                NAME (default: query file name)   DENSE_MODEL (saved bi-encoder dir)   DENSE_DOC (npz with that
 #                model's doc_emb; empty = encode the catalog)   STAGE1_PARAMS / FINAL_PARAMS (fusion weights tuned
 #                on val)   TOPN (50)   ERA_ARGS   BACKBONE (cross-encoder backbone)
 # Output dir: v2_outputs/pred_<NAME>/ ; final file: submission.csv (stage files are kept; finished steps are skipped).
@@ -21,9 +24,13 @@ NAME=${NAME:-$(basename "$QUERIES" .json)}
 DENSE_MODEL=${DENSE_MODEL:-$ROOT_O/dense_val_rr01_model}
 DENSE_DOC=${DENSE_DOC-$ROOT_O/dense_val_rr01.npz}
 STAGE1_PARAMS=${STAGE1_PARAMS:-$ROOT_O/fuse_params_rr01_stage1.json}
-FINAL_PARAMS=${FINAL_PARAMS:-$ROOT_O/fuse_params_final_rr01.json}
+FINAL_PARAMS=${FINAL_PARAMS:-$ROOT_O/fuse_params_final.json}
 TOPN=${TOPN:-50}
 ERA_ARGS=${ERA_ARGS:---known 1 --known_feat kde --lam 1.0 --lam_known 1.0}
+LAM_CUT=${LAM_CUT:-0.7}
+CUT_ERA=${CUT_ERA:-kde}   # kde | pred : era source of the candidate cut (see era_rerank.py --cut_era)
+POOL=${POOL:-100}
+HOLD=""; [ "${HOLDOUT_VAL:-0}" = 1 ] && HOLD="--holdout_val 1"
 P=$ROOT_O/pred_$NAME
 mkdir -p "$P"
 export QUERIES OUT_DIR="$P"
@@ -40,17 +47,25 @@ echo "== 1/6 BM25 $(date)"
 [ -f "$P/bm25_topk.npz" ] || BM25_SPLITS=test python bm25_retrieve.py
 echo "== 2/6 bi-encoder embeddings $(date)"
 [ -f "$P/dense.npz" ] || python dense_encode.py --model_dir "$DENSE_MODEL" ${DENSE_DOC:+--doc_from "$DENSE_DOC"} --out "$P/dense.npz"
-echo "== 3/6 stage-1 fusion + inverted softmax -> top-$TOPN candidates $(date)"
-[ -f "$P/test_cands.npz" ] || python fuse.py --mode test --dense "$P/dense.npz" --params "$STAGE1_PARAMS" \
-  --save_cands $TOPN --out "$P/submission_stage1.csv"
+echo "== 3/6 stage-1 fusion + inverted softmax -> top-$TOPN candidates (era-aware cut lam $LAM_CUT) $(date)"
+if [ ! -f "$P/test_cands.npz" ]; then
+  python fuse.py --mode test --dense "$P/dense.npz" --params "$STAGE1_PARAMS" \
+    --save_cands $TOPN --save_union "$P/union_stage1.npz" --out "$P/submission_stage1.csv"
+  if [ "$LAM_CUT" != 0 ]; then
+    mv "$P/test_cands.npz" "$P/test_cands_plain.npz"
+    python era_rerank.py --union "$P/union_stage1.npz" --mode test --queries "$QUERIES" --known 1 --known_feat kde $HOLD \
+      --cut_out "$P/test_cands_tmp.npz" --pool $POOL --topk $TOPN --lam_cut $LAM_CUT --cut_era $CUT_ERA --era_out "$P/era_cut" 2>&1 | grep -E "^ERA|wrote|queries from"
+    mv "$P/test_cands_tmp.npz" "$P/test_cands.npz"
+  fi
+fi
 echo "== 4/6 cross-encoder on the candidates $(date)"
 [ -f "$P/test_cross.npz" ] || python cross_rerank.py --cands "$P/test_cands.npz" --topn $TOPN --ckpt "$CROSS_CKPT" \
-  ${BACKBONE:+--backbone "$BACKBONE"} --out "$P/test_cross.npz"
+  ${BACKBONE:+--backbone "$BACKBONE"} ${CROSS_REUSE:+--reuse "$CROSS_REUSE"} --out "$P/test_cross.npz"
 echo "== 5/6 final fusion $(date)"
 python fuse.py --mode test --dense "$P/dense.npz" --cross "$P/test_cross.npz" --params "$FINAL_PARAMS" \
   --out "$P/submission_noera.csv" --save_union "$P/union_final.npz"
 echo "== 6/6 review-date rerank $(date)"
-python era_rerank.py --union "$P/union_final.npz" --mode test --queries "$QUERIES" $ERA_ARGS \
+python era_rerank.py --union "$P/union_final.npz" --mode test --queries "$QUERIES" $ERA_ARGS $HOLD \
   --era_out "$P/era" --out "$P/submission.csv" 2>&1 | grep -E "^ERA|wrote|queries from"
 wc -l "$P/submission.csv"
 echo "PREDICT DONE $NAME -> $P/submission.csv $(date)"
