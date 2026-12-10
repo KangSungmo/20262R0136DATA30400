@@ -23,6 +23,8 @@ p.add_argument('--topk', type=int, default=50)
 p.add_argument('--lam', type=float, default=0.7)
 p.add_argument('--known', type=int, default=1, help='1 = train products use their actual review dates')
 p.add_argument('--out', default='')
+p.add_argument('--doc_emb', default='', help='dense npz with doc_emb: adds a second era model (ridge on product '
+               'embeddings) and blends it with the TF-IDF one on out-of-fold predictions')
 p.add_argument('--era_out', default=os.path.join(OUT_DIR, 'era_pred'))
 args = p.parse_args()
 
@@ -52,10 +54,33 @@ num = np.log1p(np.c_[ln('title'), ln('features'), ln('description')]); num = (nu
 X = hstack([Xw, Xc, csr_matrix(num)]).tocsr()
 y = np.median(TS_tr, 1)
 fi = np.where(fit)[0]
-oof = np.zeros(len(fi))
-for a, b in KFold(5, shuffle=True, random_state=42).split(fi):
-    oof[b] = Ridge(alpha=1.0).fit(X[q_item[fi[a]]], y[fi[a]]).predict(X[q_item[fi[b]]])
-pred = Ridge(alpha=1.0).fit(X[q_item[fi]], y[fi]).predict(X)
+def fit_predict(F, alpha):
+    """5-fold out-of-fold predictions for the fit products + a full model's predictions for every item"""
+    o_ = np.zeros(len(fi))
+    for a, b in KFold(5, shuffle=True, random_state=42).split(fi):
+        o_[b] = Ridge(alpha=alpha).fit(F[q_item[fi[a]]], y[fi[a]]).predict(F[q_item[fi[b]]])
+    return o_, Ridge(alpha=alpha).fit(F[q_item[fi]], y[fi]).predict(F)
+
+
+def report(nm, p_):
+    if args.mode == 'val':   # val products were never used for fitting: honest error of the era model
+        v = np.where(~fit)[0]
+        print(f'ERA model [{nm}] on unseen val products: MAE {np.abs(y[v] - p_[q_item[v]]).mean():.3f} years, '
+              f'R2 {1 - ((y[v] - p_[q_item[v]]) ** 2).sum() / ((y[v] - y[v].mean()) ** 2).sum():.3f}')
+
+
+oof, pred = fit_predict(X, 1.0)
+report('tfidf', pred)
+if args.doc_emb:
+    E = np.load(args.doc_emb)['doc_emb'].astype(np.float64)
+    E = (E - E.mean(0)) / (E.std(0) + 1e-9)
+    oof_e, pred_e = fit_predict(E, 300.0)
+    report('embedding', pred_e)
+    A = np.c_[oof, oof_e, np.ones(len(fi))]
+    wb = np.linalg.lstsq(A, y[fi], rcond=None)[0]
+    print('ERA blend weights (tfidf, embedding, intercept):', wb.round(3))
+    oof = A @ wb; pred = np.c_[pred, pred_e, np.ones(N)] @ wb
+    report('blend', pred)
 r2 = 1 - ((y[fi] - oof) ** 2).sum() / ((y[fi] - y[fi].mean()) ** 2).sum()
 b_pred = float(np.abs(y[fi] - oof).mean())                       # query median vs predicted era, true pairs
 perm = np.argsort(rng.random(TS_tr.shape), 1); S = np.take_along_axis(TS_tr, perm, 1)
