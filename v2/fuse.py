@@ -47,6 +47,10 @@ p.add_argument('--cv', type=int, default=0, help='val: also 2-fold CV (tune weig
 p.add_argument('--assign_diag', type=int, default=0, help='val: Sinkhorn k-step / lock / Hungarian diagnostics '
                '(assign_lib.py) on the best fused score')
 p.add_argument('--hits_out', default='', help='val: write per-query top-10 hits (in-sample best and CV) to this json')
+p.add_argument('--bn_dump', default='', help='val: write the bottleneck-analysis dump (per-query gold ranks per signal, '
+               'top-K lists with every signal, item hub statistics, test top-10) to this npz')
+p.add_argument('--bn_k', type=int, default=100)
+p.add_argument('--bn_fixed', default='', help='val: skip the weight search and use this params json (w, a, t)')
 args = p.parse_args()
 
 cat, train, test = load_all()
@@ -291,7 +295,13 @@ if args.mode == 'val':
                     best = (rc, dict(best[1], a=a, t=t))
         return best, F_
 
-    best, F_ = search()
+    if args.bn_fixed:
+        P0 = json.load(open(args.bn_fixed))
+        F_ = fused(P0['w'])
+        best = (recall(inv_softmax(F_, P0['a'], P0['t'])), dict(w=P0['w'], a=P0['a'], t=P0['t']))
+        print('fixed params', best)
+    else:
+        best, F_ = search()
     in_hits = hits(inv_softmax(F_, best[1]['a'], best[1]['t']))
     oof = None
     if args.cv:
@@ -354,6 +364,86 @@ if args.mode == 'val':
         json.dump(dict(ks=ks, recall=[float(np.mean(inu & (rank < k))) for k in ks], union=float(inu.mean()),
                        gold_rank=np.where(inu, rank, -1).tolist()),
                   open(os.path.join(OUT_DIR, 'funnel_val%s.json' % args.cands_tag), 'w'))
+    if args.bn_dump:
+        # ---- bottleneck dump: everything needed to study WHICH golds are lost and to WHAT ----
+        a0, t0 = best[1]['a'], best[1]['t']
+        FIN = np.where(valid, inv_softmax(F_, a0, t0), -np.inf)
+        X = np.where(valid, F_ / t0, -np.inf)
+        E = np.exp(X - X[valid].max())
+        cs = np.bincount(Cs[valid], weights=E[valid], minlength=N)
+        pen_item = (a0 * t0 * np.log(cs + 1e-30)).astype(np.float32)      # hub penalty of every item
+        K = args.bn_k
+        order = np.argsort(-FIN, 1)[:, :K]
+        ev = np.arange(n_eval)
+        topo = order[:n_eval]
+        D = dict(names=np.array(names), w=np.array(best[1]['w'], np.float32), a=a0, t=t0, n_eval=n_eval,
+                 val_rows=np.array(val_rows), gold=gold.astype(np.int32),
+                 top_idx=np.take_along_axis(Cs[:n_eval], topo, 1).astype(np.int32),
+                 top_valid=np.take_along_axis(valid[:n_eval], topo, 1),
+                 top_fused=np.take_along_axis(F_[:n_eval], topo, 1).astype(np.float32),
+                 top_final=np.take_along_axis(FIN[:n_eval], topo, 1).astype(np.float32),
+                 top_feats=np.stack([np.take_along_axis(f[:n_eval], topo, 1) for f in feats], 2).astype(np.float32),
+                 pen_item=pen_item, union_size=valid[:n_eval].sum(1).astype(np.int32))
+        if cross_rows:
+            D['top_has_cross'] = np.take_along_axis(has[:n_eval], topo, 1)
+        # gold position in the union and its value / rank under every signal
+        gpos = np.array([int(np.argmax(C[r] == g)) if (C[r] == g).any() else -1 for r, g in enumerate(gold)])
+        inu = gpos >= 0
+        gp = np.where(inu, gpos, 0)
+
+        def grank(M):
+            M = np.where(valid[:n_eval], M[:n_eval], -np.inf)
+            return np.where(inu, (M > M[ev, gp][:, None]).sum(1), -1).astype(np.int32)
+        D.update(gold_in_union=inu, gold_rank_fused=grank(F_), gold_rank_final=grank(FIN),
+                 gold_rank_feats=np.stack([grank(f) for f in feats], 1),
+                 gold_feats=np.stack([np.where(inu, f[ev, gp], np.nan) for f in feats], 1).astype(np.float32),
+                 gold_fused=np.where(inu, F_[ev, gp], np.nan).astype(np.float32),
+                 gold_final=np.where(inu, FIN[ev, gp], np.nan).astype(np.float32))
+        for n_, f in zip(names, feats):   # each signal alone + inv-softmax (does the hub correction help this signal?)
+            D['gold_rank_invs_' + ('dense' if n_.startswith('dense') else n_)] = grank(inv_softmax(f, 0.8, 1.0))
+        if cross_rows:
+            D['gold_has_cross'] = inu & has[ev, gp]
+        # raw retriever ranks over the whole catalog
+        D['gold_rank_bm25_raw'] = np.array([int(np.argmax(bm['train_idx'][i] == g)) if (bm['train_idx'][i] == g).any()
+                                            else -1 for i, g in zip(val_rows, gold)], np.int32)
+        if dense_full:
+            Qall, Dall = dense_full[0]
+            S = Qall[:n_eval] @ Dall.T
+            D['gold_dense_cos'] = S[ev, gold].astype(np.float32)
+            D['gold_rank_dense_raw'] = (S > S[ev, gold][:, None]).sum(1).astype(np.int32)
+            D['dense_top1_cos'] = S.max(1).astype(np.float32)
+            dtop = np.argsort(-S, 1)[:, :20]
+            D['dense_top_idx'] = dtop.astype(np.int32)
+            D['dense_top_cos'] = np.take_along_axis(S, dtop, 1).astype(np.float32)
+            # product-product neighbours in the dense space (near-duplicate products)
+            nb_i = np.zeros((N, 6), np.int32); nb_s = np.zeros((N, 6), np.float32)
+            for st in range(0, N, 2048):
+                G = Dall[st:st + 2048] @ Dall.T
+                G[np.arange(G.shape[0]), np.arange(st, st + G.shape[0])] = -1
+                o_ = np.argpartition(-G, 6, 1)[:, :6]
+                v_ = np.take_along_axis(G, o_, 1); oo = np.argsort(-v_, 1)
+                nb_i[st:st + 2048] = np.take_along_axis(o_, oo, 1); nb_s[st:st + 2048] = np.take_along_axis(v_, oo, 1)
+            D.update(item_nb_idx=nb_i, item_nb_cos=nb_s)
+            # query-query: nearest other queries (val+test) in the dense query space, for hub/twin-query analysis
+            Sq = Qall[:n_eval] @ Qall.T
+            Sq[ev, ev] = -1
+            qo = np.argsort(-Sq, 1)[:, :5]
+            D.update(q_nb_row=qo.astype(np.int32), q_nb_cos=np.take_along_axis(Sq, qo, 1).astype(np.float32))
+        # item-level demand: how many val / test rows put the item in their final top-1 / top-10 / union
+        t10all = np.take_along_axis(Cs, order[:, :10], 1)
+        for nm, rows_ in (('val', np.arange(n_eval)), ('test', np.arange(n_eval, nq))):
+            D[f'item_top1_{nm}'] = np.bincount(t10all[rows_, 0], minlength=N).astype(np.int32)
+            D[f'item_top10_{nm}'] = np.bincount(t10all[rows_].ravel(), minlength=N).astype(np.int32)
+            D[f'item_union_{nm}'] = np.bincount(Cs[rows_][valid[rows_]], minlength=N).astype(np.int32)
+        if nq > n_eval:   # test rows under the val-tuned params (val dense model): top-10 + scores, confidence analysis
+            D['test_top_idx'] = t10all[n_eval:].astype(np.int32)
+            D['test_top_final'] = np.take_along_axis(FIN[n_eval:], order[n_eval:, :10], 1).astype(np.float32)
+            D['test_top_fused'] = np.take_along_axis(F_[n_eval:], order[n_eval:, :10], 1).astype(np.float32)
+        np.savez_compressed(args.bn_dump, **D)
+        hit10 = inu & (D['gold_rank_final'] < 10)
+        print(f'BN_DUMP wrote {args.bn_dump}  ({os.path.getsize(args.bn_dump) / 1e6:.1f} MB)  val R@10 {hit10.mean():.4f}  '
+              f'union {inu.mean():.4f}  keys {len(D)}')
+        print('BN_DUMP DONE')
     if known_feats:
         USE_KNOWN[0] = True
         print('val with known-review features (cost on queries whose product has no train reviews):',
