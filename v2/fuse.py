@@ -46,6 +46,8 @@ p.add_argument('--cv', type=int, default=0, help='val: also 2-fold CV (tune weig
                'score the other half) -> honest R@10 without selection bias')
 p.add_argument('--assign_diag', type=int, default=0, help='val: Sinkhorn k-step / lock / Hungarian diagnostics '
                '(assign_lib.py) on the best fused score')
+p.add_argument('--gate_diag', type=int, default=0, help='val: per-query weight-set switching by CE confidence '
+               '(oracle ceiling + 2-fold CV decision stump)')
 p.add_argument('--hits_out', default='', help='val: write per-query top-10 hits (in-sample best and CV) to this json')
 args = p.parse_args()
 
@@ -306,6 +308,73 @@ if args.mode == 'val':
                   f'(in-half {b[0]:.4f}) | held-out half R@10 {h[fold == f].mean():.4f}')
         SEL[0] = np.arange(n_eval)
         print(f'CV2 held-out R@10 {oof.mean():.4f}  (in-sample best {best[0]:.4f})')
+    if args.gate_diag and 'cross' in names:
+        # Can per-query weights help? Presets share the best (a, t); the gate picks one per query.
+        a0, t0 = best[1]['a'], best[1]['t']
+        nf = len(feats); ic = names.index('cross')
+        def wvec(d):  # d: {feature index: weight}
+            w = np.zeros(nf); [w.__setitem__(k, v) for k, v in d.items()]; return [float(x) for x in w / w.sum()]
+        presets = {'current': best[1]['w'], 'ce_heavy': wvec({0: .05, 1: .3, ic: .65}),
+                   'ce_only': wvec({ic: 1.0}), 'dense_heavy': wvec({0: .15, 1: .75, ic: .1}),
+                   'no_ce': wvec({0: .2, 1: .8})}
+        PH = {k: hits(inv_softmax(fused(w), a0, t0)) for k, w in presets.items()}
+        print(f'== GATE diag (presets share a {a0} t {t0}); val R@10 per preset:')
+        for k, h in PH.items():
+            print(f'   {k:12s} w {[round(x, 2) for x in presets[k]]} R@10 {h.mean():.4f} | '
+                  f'vs current won {int((h & ~PH["current"]).sum())} lost {int((PH["current"] & ~h).sum())}')
+        anyh = np.any(np.stack(list(PH.values())), 0)
+        print(f'   ORACLE ceiling (best preset per query, gold known): {anyh.mean():.4f} | '
+              f'current+one other: ' + ', '.join(f'{k} {(PH["current"] | h).mean():.4f}' for k, h in PH.items() if k != 'current'))
+        # query-level confidence features (val rows)
+        crv = np.where(has[:n_eval], cr[:n_eval], -np.inf)
+        oc = np.argsort(-crv, 1)
+        c1 = np.take_along_axis(crv, oc[:, :1], 1)[:, 0]; c2 = np.take_along_axis(crv, oc[:, 1:2], 1)[:, 0]
+        dz = np.where(valid[:n_eval], feats[1][:n_eval], -np.inf)
+        od = np.argsort(-dz, 1)
+        d1 = np.take_along_axis(dz, od[:, :1], 1)[:, 0]; d2 = np.take_along_axis(dz, od[:, 1:2], 1)[:, 0]
+        cur = np.where(valid, inv_softmax(fused(presets['current']), a0, t0), -np.inf)[:n_eval]
+        ocur = np.argsort(-cur, 1)
+        Ct = lambda o: np.take_along_axis(Cs[:n_eval], o[:, :10], 1)
+        tc, td, tf = Ct(oc), Ct(od), Ct(ocur)
+        ov = lambda A_, B_: np.array([len(set(x) & set(y)) for x, y in zip(A_.tolist(), B_.tolist())]) / 10
+        QF = {'ce_margin12': c1 - c2, 'ce_top1_raw': c1, 'dense_margin12': d1 - d2,
+              'overlap_ce_dense_top10': ov(tc, td), 'overlap_ce_fused_top10': ov(tc, tf),
+              'ce_top1_eq_dense_top1': (tc[:, 0] == td[:, 0]).astype(float)}
+        hc = PH['current']
+        print('   R@10 of current by query-feature quartile (does confidence predict failure?):')
+        for fn, x in QF.items():
+            b = np.minimum((np.argsort(np.argsort(x, kind='stable'), kind='stable') * 4) // len(x), 3)  # rank quartiles (ties ok)
+            print(f'     {fn:24s} ' + ' '.join(f'Q{j + 1} {hc[b == j].mean():.3f}' for j in range(4)))
+        # decision stump: use preset `alt` when feature is below/above threshold; fitted on one half, scored on the other
+        def fit(idx):
+            bestc = (hc[idx].mean(), None)
+            for alt, ha in PH.items():
+                if alt == 'current':
+                    continue
+                for fn, x in QF.items():
+                    for q in np.arange(0.1, 0.95, 0.1):
+                        th = np.quantile(x[idx], q)
+                        for sgn in (1, -1):
+                            use = (sgn * (x - th)) < 0
+                            r = np.where(use, ha, hc)[idx].mean()
+                            if r > bestc[0] + 1e-12:
+                                bestc = (r, (alt, fn, sgn, th, q))
+            return bestc
+        fold = np.random.default_rng(0).permutation(n_eval) % 2
+        oof = np.zeros(n_eval, bool); oof_base = np.zeros(n_eval, bool)
+        for f in (0, 1):
+            tr_, te_ = np.where(fold != f)[0], np.where(fold == f)[0]
+            r, rule = fit(tr_)
+            if rule is None:
+                oof[te_] = hc[te_]
+            else:
+                alt, fn, sgn, th, q = rule
+                use = (sgn * (QF[fn] - th)) < 0
+                oof[te_] = np.where(use, PH[alt], hc)[te_]
+            print(f'   CV fold {f}: rule {rule if rule is None else (rule[0], rule[1], "below" if rule[2] == 1 else "above", round(float(rule[3]), 3), round(float(rule[4]), 1))} '
+                  f'in-half {r:.4f} | held-out {oof[te_].mean():.4f} vs current {hc[te_].mean():.4f}')
+        print(f'   GATE CV2 held-out R@10 {oof.mean():.4f} vs current (same weights everywhere) {hc.mean():.4f} | '
+              f'won {int((oof & ~hc).sum())} lost {int((hc & ~oof).sum())}')
     if args.assign_diag:
         import assign_lib as AL
         vrows = np.arange(n_eval)
