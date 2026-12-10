@@ -54,7 +54,7 @@ if [ ! -f "$P/test_cands.npz" ]; then
   if [ "$LAM_CUT" != 0 ]; then
     mv "$P/test_cands.npz" "$P/test_cands_plain.npz"
     python era_rerank.py --union "$P/union_stage1.npz" --mode test --queries "$QUERIES" --known 1 --known_feat kde $HOLD \
-      --cut_out "$P/test_cands_tmp.npz" --pool $POOL --topk $TOPN --lam_cut $LAM_CUT --cut_era $CUT_ERA --era_out "$P/era_cut" 2>&1 | grep -E "^ERA|wrote|queries from"
+      --cut_out "$P/test_cands_tmp.npz" --pool $POOL --topk $TOPN --lam_cut $LAM_CUT --cut_era $CUT_ERA --era_out "$P/era_cut" 2>&1 | tee "$P/era_cut.log" | grep -E "^ERA|wrote|queries from|Traceback|Error"
     mv "$P/test_cands_tmp.npz" "$P/test_cands.npz"
   fi
 fi
@@ -66,6 +66,6 @@ python fuse.py --mode test --dense "$P/dense.npz" --cross "$P/test_cross.npz" --
   --out "$P/submission_noera.csv" --save_union "$P/union_final.npz"
 echo "== 6/6 review-date rerank $(date)"
 python era_rerank.py --union "$P/union_final.npz" --mode test --queries "$QUERIES" $ERA_ARGS $HOLD \
-  --era_out "$P/era" --out "$P/submission.csv" 2>&1 | grep -E "^ERA|wrote|queries from"
+  --era_out "$P/era" --out "$P/submission.csv" 2>&1 | tee "$P/era_rerank.log" | grep -E "^ERA|wrote|queries from|Traceback|Error"
 wc -l "$P/submission.csv"
 echo "PREDICT DONE $NAME -> $P/submission.csv $(date)"
