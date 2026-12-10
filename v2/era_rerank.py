@@ -1,0 +1,120 @@
+"""Diagnostic: review-date signal ("era") as a post-hoc rerank of the final top-K. CPU only.
+
+Idea: the text models never see review timestamps. A product's text predicts WHEN it gets reviewed
+(listing style, product generation): a TF-IDF ridge on the train products gives each catalog item a
+predicted median review year. A query's five review dates should be close to its product's era.
+ - item never seen in train  -> predicted era (noisy, MAE ~1.7y)
+ - item is a train product   -> its actual median train-review date (MAE ~0.8y)   [--known 1]
+Both are turned into a Laplace log-likelihood ratio  log p(gap | match) / p(gap | random pair), so the two
+sources are comparable, and  lam * LLR  is added to the z-scored final score of the top-K candidates.
+
+  val : python era_rerank.py --union ../v2_outputs/union_val_final.npz  --mode val
+  test: python era_rerank.py --union ../v2_outputs/union_test_final.npz --mode test --known 1 --lam 0.7 --out sub.csv
+Union files come from fuse.py --save_union (cands, valid, base=final score, gold, qidx).
+"""
+import argparse, csv, json, os
+import numpy as np
+from common import load_all, load_split, doc_text, OUT_DIR, save_manifest
+
+p = argparse.ArgumentParser()
+p.add_argument('--union', required=True)
+p.add_argument('--mode', default='val', choices=['val', 'test'])
+p.add_argument('--topk', type=int, default=50)
+p.add_argument('--lam', type=float, default=0.7)
+p.add_argument('--known', type=int, default=1, help='1 = train products use their actual review dates')
+p.add_argument('--out', default='')
+p.add_argument('--era_out', default=os.path.join(OUT_DIR, 'era_pred'))
+args = p.parse_args()
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import KFold
+from scipy.sparse import hstack, csr_matrix
+
+cat, train, test = load_all()
+N = len(cat)
+item_index = {c['item_id']: i for i, c in enumerate(cat)}
+tr_ids, va_ids = load_split()
+year = lambda q: np.array([r['timestamp'] for r in q['reviews']], np.float64) / 864e5 / 365.25 + 1970
+TS_tr = np.stack([year(q) for q in train]); TS_te = np.stack([year(q) for q in test])
+q_item = np.array([item_index[q['item_id']] for q in train])
+# products whose reviews we may learn from: split-train in val mode (val products stay unseen), all train in test mode
+fit = np.array([args.mode == 'test' or q['query_id'] in tr_ids for q in train])
+rng = np.random.default_rng(42)
+
+# ---- era model: product text -> median review year ----
+Xw = TfidfVectorizer(sublinear_tf=True, min_df=3, ngram_range=(1, 2), max_features=400000).fit_transform(
+    [doc_text(c, 1000) for c in cat])
+Xc = TfidfVectorizer(sublinear_tf=True, min_df=5, analyzer='char', ngram_range=(1, 3), lowercase=False,
+                     max_features=200000).fit_transform([c['title'] + ' | ' + (c.get('features') or '')[:300] for c in cat])
+ln = lambda f: np.array([len((c.get(f) or '').split()) for c in cat], np.float64)
+num = np.log1p(np.c_[ln('title'), ln('features'), ln('description')]); num = (num - num.mean(0)) / num.std(0)
+X = hstack([Xw, Xc, csr_matrix(num)]).tocsr()
+y = np.median(TS_tr, 1)
+fi = np.where(fit)[0]
+oof = np.zeros(len(fi))
+for a, b in KFold(5, shuffle=True, random_state=42).split(fi):
+    oof[b] = Ridge(alpha=1.0).fit(X[q_item[fi[a]]], y[fi[a]]).predict(X[q_item[fi[b]]])
+pred = Ridge(alpha=1.0).fit(X[q_item[fi]], y[fi]).predict(X)
+r2 = 1 - ((y[fi] - oof) ** 2).sum() / ((y[fi] - y[fi].mean()) ** 2).sum()
+b_pred = float(np.abs(y[fi] - oof).mean())                       # query median vs predicted era, true pairs
+perm = np.argsort(rng.random(TS_tr.shape), 1); S = np.take_along_axis(TS_tr, perm, 1)
+b_known = float(np.abs(np.median(S[:, :3], 1) - S[:, 3:].mean(1))[fit].mean())   # 3 vs 2 reviews of one product
+b_rand = float(np.abs(y[fi] - y[rng.permutation(fi)]).mean())    # random pairs
+print(f'ERA model: OOF R2 {r2:.3f} | Laplace scales (years): predicted {b_pred:.2f}, known {b_known:.2f}, random {b_rand:.2f}')
+known_date = np.full(N, np.nan); known_date[q_item[fi]] = y[fi]
+np.savez(args.era_out + f'_{args.mode}.npz', pred=pred.astype(np.float32), known_date=known_date,
+         b=np.array([b_pred, b_known, b_rand]))
+
+# ---- rerank the top-K of the final ranking ----
+U = np.load(args.union)
+C, valid, base, qidx = U['cands'], U['valid'], U['base'], U['qidx']
+sc = np.where(valid, base, -np.inf)
+K = args.topk
+o = np.argsort(-sc, 1)[:, :K]
+Ck = np.take_along_axis(C, o, 1); Bk = np.take_along_axis(sc, o, 1)
+Z = (Bk - Bk.mean(1, keepdims=True)) / (Bk.std(1, keepdims=True) + 1e-9)
+q_med = np.median(TS_tr[qidx] if args.mode == 'val' else TS_te[qidx], 1)[:, None]
+llr = lambda gap, b: -np.abs(gap) / b + np.abs(gap) / b_rand - np.log(b / b_rand)
+L_pred = llr(pred[Ck] - q_med, b_pred)
+kn = ~np.isnan(known_date[Ck])
+L_mix = np.where(kn, llr(np.nan_to_num(known_date[Ck]) - q_med, b_known), L_pred)
+print(f'top-{K} candidates that are train products: {kn.mean():.3f}')
+
+
+def top10(S):
+    return np.take_along_axis(Ck, np.argsort(-S, 1)[:, :10], 1)
+
+
+if args.mode == 'val':
+    gold = U['gold']
+    hit = lambda S: (top10(S) == gold[:, None]).any(1)
+    h0 = hit(Z); n = len(gold)
+    fold = np.random.default_rng(0).permutation(n) % 2
+    print(f'ERA val base R@10 {h0.mean():.4f} (gold in top-{K}: {(Ck == gold[:, None]).any(1).mean():.4f})')
+    for nm, L in (('predicted only', L_pred), ('known dates for train products', L_mix)):
+        res = {l: hit(Z + l * L) for l in (0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5)}
+        cv = np.zeros(n, bool)
+        for f in (0, 1):
+            bl = max(res, key=lambda l: res[l][fold != f].mean()); cv[fold == f] = res[bl][fold == f]
+        print(f'ERA val {nm:32s} ' + ' '.join(f'{l}:{v.mean():.4f}' for l, v in res.items()) +
+              f' | CV2 {cv.mean():.4f} won {int((cv & ~h0).sum())} lost {int((h0 & ~cv).sum())}')
+else:
+    L = L_mix if args.known else L_pred
+    t10 = top10(Z + args.lam * L)
+    t10_0 = top10(Z)
+    print(f'ERA test: lam {args.lam} known {args.known} | queries whose top-10 set changes '
+          f'{np.mean([set(a) != set(b) for a, b in zip(t10.tolist(), t10_0.tolist())]):.3f} | top-1 changes '
+          f'{(t10[:, 0] != t10_0[:, 0]).mean():.3f} | top-1 is a train product {kn[np.arange(len(Ck)), np.argsort(-(Z + args.lam * L), 1)[:, 0]].mean():.3f} '
+          f'(before {kn[:, 0].mean():.3f})')
+    out = args.out or os.path.join(OUT_DIR, 'submission_era.csv')
+    ids = [c['item_id'] for c in cat]
+    with open(out, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['query_id'] + [f'item_id_{k}' for k in range(1, 11)])
+        for qi, row in zip(qidx, t10):
+            assert len(set(row.tolist())) == 10
+            w.writerow([test[qi]['query_id']] + [ids[k] for k in row])
+    print('wrote', out, len(t10))
+    save_manifest(os.path.basename(out).replace('.csv', ''), args, b_pred=b_pred, b_known=b_known, b_rand=b_rand, era_r2=r2)
+print('ERA_RERANK DONE')
