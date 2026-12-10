@@ -17,6 +17,9 @@ p = argparse.ArgumentParser()
 p.add_argument('--old', default=os.path.join(OUT_DIR, 'val_cross.npz'))
 p.add_argument('--new', default=os.path.join(OUT_DIR, 'val_cross_ce_r1.npz'))
 p.add_argument('--w', type=float, nargs='+', default=[0.3, 0.5, 0.7], help='weight on the NEW CE')
+p.add_argument('--new_topk', type=int, default=0,
+               help='>0: simulate scoring only the first K list positions (fused order) with the new CE: '
+                    'z_new over those K, positions >= K keep z_old')
 p.add_argument('--out_prefix', default=os.path.join(OUT_DIR, 'val_cross_blend'))
 args = p.parse_args()
 
@@ -38,6 +41,13 @@ def rowz(S):
 
 
 Zo, Zn = rowz(A['scores']), rowz(B['scores'])
+if args.new_topk:
+    K = args.new_topk
+    pos = np.arange(cands.shape[1])[None, :] < K
+    Sk = np.where(pos & valid, B['scores'], np.nan).astype(np.float64)
+    mk = np.nanmean(Sk, 1, keepdims=True); sk = np.nanstd(Sk, 1, keepdims=True)
+    Zn = np.where(pos & valid, (Sk - mk) / (sk + 1e-9), Zo)  # beyond K: no new score -> old z only
+    print(f'new CE only on the first {K} positions; the rest keep the old CE z-score')
 cat, train, _ = load_all(); ix = {c['item_id']: i for i, c in enumerate(cat)}
 is_val = np.array([str(s) == 'train' for s in A['split']])
 gold = np.array([ix[train[int(q)]['item_id']] if v else -2 for q, v in zip(A['qidx'], is_val)])

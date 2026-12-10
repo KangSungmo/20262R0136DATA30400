@@ -42,6 +42,9 @@ p.add_argument('--cands_tag', default='', help='suffix for saved candidate files
 p.add_argument('--save_union', default='',
                help='write the whole candidate union + final fused score (input of attn_rerank.py)')
 p.add_argument('--funnel', type=int, default=1, help='val: print gold recall@k of the fused ranking (experiment A0)')
+p.add_argument('--cv', type=int, default=0, help='val: also 2-fold CV (tune weights/a/t on one half of the val queries, '
+               'score the other half) -> honest R@10 without selection bias')
+p.add_argument('--hits_out', default='', help='val: write per-query top-10 hits (in-sample best and CV) to this json')
 args = p.parse_args()
 
 cat, train, test = load_all()
@@ -238,9 +241,16 @@ def top10(score):
     return np.take_along_axis(Cs, o, 1)
 
 
-def recall(score):
+SEL = [np.arange(n_eval)]  # val queries the search scores (changed by --cv)
+
+
+def hits(score):
     t = top10(score)[:n_eval]
-    return float(np.mean([g in row for g, row in zip(gold, t)]))
+    return np.array([g in row for g, row in zip(gold, t)])
+
+
+def recall(score):
+    return float(hits(score)[SEL[0]].mean())
 
 
 USE_KNOWN = [args.mode == 'test']  # val products never have train reviews: tune base weights without them
@@ -261,19 +271,43 @@ if args.mode == 'val':
     steps = np.arange(0, 1.01, 0.1 if len(feats) <= 4 else 0.2)
     grid_w = [list(w) + [round(1 - sum(w), 2)] for w in itertools.product(steps, repeat=len(feats) - 1)
               if sum(w) <= 1.0 + 1e-9]
-    # 1) weights with a default inverted-softmax setting, 2) then (a, t) for the best weights
-    best = (0, None)
-    for w in grid_w:
-        rc = recall(inv_softmax(fused(w), 0.8, 1.0))
-        if rc > best[0]:
-            best = (rc, dict(w=[float(x) for x in w], a=0.8, t=1.0))
-    print('weight search', best)
-    F_ = fused(best[1]['w'])
-    for a in [0.4, 0.6, 0.8, 1.0]:
-        for t in [0.3, 0.5, 0.7, 1.0, 1.5, 2.0]:
-            rc = recall(inv_softmax(F_, a, t))
+
+    def search(verbose=True):
+        # 1) weights with a default inverted-softmax setting, 2) then (a, t) for the best weights
+        best = (0, None)
+        for w in grid_w:
+            rc = recall(inv_softmax(fused(w), 0.8, 1.0))
             if rc > best[0]:
-                best = (rc, dict(best[1], a=a, t=t))
+                best = (rc, dict(w=[float(x) for x in w], a=0.8, t=1.0))
+        if verbose:
+            print('weight search', best)
+        F_ = fused(best[1]['w'])
+        for a in [0.4, 0.6, 0.8, 1.0]:
+            for t in [0.3, 0.5, 0.7, 1.0, 1.5, 2.0]:
+                rc = recall(inv_softmax(F_, a, t))
+                if rc > best[0]:
+                    best = (rc, dict(best[1], a=a, t=t))
+        return best, F_
+
+    best, F_ = search()
+    in_hits = hits(inv_softmax(F_, best[1]['a'], best[1]['t']))
+    oof = None
+    if args.cv:
+        fold = np.random.default_rng(0).permutation(n_eval) % 2  # same split in every run -> paired comparison
+        oof = np.zeros(n_eval, bool)
+        for f in (0, 1):
+            SEL[0] = np.where(fold != f)[0]
+            b, Fb = search(verbose=False)
+            h = hits(inv_softmax(Fb, b[1]['a'], b[1]['t']))
+            oof[fold == f] = h[fold == f]
+            print(f'CV fold {f}: tuned on other half -> w {b[1]["w"]} a {b[1]["a"]} t {b[1]["t"]} '
+                  f'(in-half {b[0]:.4f}) | held-out half R@10 {h[fold == f].mean():.4f}')
+        SEL[0] = np.arange(n_eval)
+        print(f'CV2 held-out R@10 {oof.mean():.4f}  (in-sample best {best[0]:.4f})')
+    if args.hits_out:
+        json.dump(dict(in_sample=in_hits.astype(int).tolist(), cv=None if oof is None else oof.astype(int).tolist(),
+                       best=best[1], names=names), open(args.hits_out, 'w'))
+        print('wrote', args.hits_out)
     print('raw fused (no inv-softmax)', round(recall(F_), 4))
     print('BEST', best)
     if args.funnel:
