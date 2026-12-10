@@ -22,6 +22,11 @@ p.add_argument('--mode', default='val', choices=['val', 'test'])
 p.add_argument('--topk', type=int, default=50)
 p.add_argument('--lam', type=float, default=0.7)
 p.add_argument('--known', type=int, default=1, help='1 = train products use their actual review dates')
+p.add_argument('--lam_known', type=float, default=-1, help='weight of the known-date term (default: --lam)')
+p.add_argument('--known_feat', default='median', choices=['median', 'kde'],
+               help='median: gap between the two median dates. kde: likelihood of the five query dates under a Laplace '
+                    'kernel density of the product\'s five train-review dates (uses all dates, not only the medians)')
+p.add_argument('--kde_b', type=float, default=1.0, help='kernel width (years) of --known_feat kde')
 p.add_argument('--out', default='')
 p.add_argument('--doc_emb', default='', help='dense npz with doc_emb: adds a second era model (ridge on product '
                'embeddings) and blends it with the TF-IDF one on out-of-fold predictions')
@@ -88,6 +93,7 @@ b_known = float(np.abs(np.median(S[:, :3], 1) - S[:, 3:].mean(1))[fit].mean())  
 b_rand = float(np.abs(y[fi] - y[rng.permutation(fi)]).mean())    # random pairs
 print(f'ERA model: OOF R2 {r2:.3f} | Laplace scales (years): predicted {b_pred:.2f}, known {b_known:.2f}, random {b_rand:.2f}')
 known_date = np.full(N, np.nan); known_date[q_item[fi]] = y[fi]
+known_all = np.full((N, TS_tr.shape[1]), np.nan); known_all[q_item[fi]] = TS_tr[fi]
 np.savez(args.era_out + f'_{args.mode}.npz', pred=pred.astype(np.float32), known_date=known_date,
          b=np.array([b_pred, b_known, b_rand]))
 
@@ -103,7 +109,19 @@ q_med = np.median(TS_tr[qidx] if args.mode == 'val' else TS_te[qidx], 1)[:, None
 llr = lambda gap, b: -np.abs(gap) / b + np.abs(gap) / b_rand - np.log(b / b_rand)
 L_pred = llr(pred[Ck] - q_med, b_pred)
 kn = ~np.isnan(known_date[Ck])
-L_mix = np.where(kn, llr(np.nan_to_num(known_date[Ck]) - q_med, b_known), L_pred)
+lam_known = args.lam if args.lam_known < 0 else args.lam_known
+if args.known_feat == 'median':
+    L_known = llr(np.nan_to_num(known_date[Ck]) - q_med, b_known)
+else:
+    Qd = TS_tr[qidx] if args.mode == 'val' else TS_te[qidx]            # (n, 5) query review dates
+    L_known = np.zeros(Ck.shape)
+    for st in range(0, len(Ck), 512):
+        pair = np.abs(np.nan_to_num(known_all[Ck[st:st + 512]])[:, :, :, None] - Qd[st:st + 512][:, None, None, :])
+        L_known[st:st + 512] = np.log(np.exp(-pair / args.kde_b).mean(2) / (2 * args.kde_b) + 1e-12).mean(2) \
+            + np.log(2 * b_rand)
+# L_mix is scaled so that a single --lam multiplies it: known items get lam_known, the others lam
+L_mix = np.where(kn, L_known * (lam_known / max(args.lam, 1e-9)), L_pred)
+print(f'ERA known-date term: {args.known_feat} (kde_b {args.kde_b}), lam_known {lam_known}, lam (predicted) {args.lam}')
 print(f'top-{K} candidates that are train products: {kn.mean():.3f}')
 
 
