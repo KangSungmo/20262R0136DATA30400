@@ -32,6 +32,8 @@ p.add_argument('--hard_hi', type=int, default=15)
 p.add_argument('--n_hard', type=int, default=10)
 p.add_argument('--n_rand', type=int, default=2)
 p.add_argument('--dup_jacc', type=float, default=0.8)
+p.add_argument('--exclude_train_gold', type=int, default=0, help='1: never use a train gold item (another query\'s answer) '
+               'as a hard negative (variant B: keeps the CE\'s lean toward train golds, which can be test answers)')
 p.add_argument('--lr', type=float, default=1e-5)
 p.add_argument('--epochs', type=int, default=1)
 p.add_argument('--micro', type=int, default=2, help='queries per forward')
@@ -99,6 +101,8 @@ else:
             jac = len(TITLE_TOK[d] & TITLE_TOK[gold]) / max(1, len(TITLE_TOK[d] | TITLE_TOK[gold]))
             if TITLES[d] == TITLES[gold] or jac >= args.dup_jacc:
                 n_dup += 1
+                continue
+            if args.exclude_train_gold and d in train_gold_items:
                 continue
             ok.append(d)
         pool = ok[args.hard_lo - 1:args.hard_hi]
