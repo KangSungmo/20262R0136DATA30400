@@ -44,6 +44,8 @@ p.add_argument('--save_union', default='',
 p.add_argument('--funnel', type=int, default=1, help='val: print gold recall@k of the fused ranking (experiment A0)')
 p.add_argument('--cv', type=int, default=0, help='val: also 2-fold CV (tune weights/a/t on one half of the val queries, '
                'score the other half) -> honest R@10 without selection bias')
+p.add_argument('--assign_diag', type=int, default=0, help='val: Sinkhorn k-step / lock / Hungarian diagnostics '
+               '(assign_lib.py) on the best fused score')
 p.add_argument('--hits_out', default='', help='val: write per-query top-10 hits (in-sample best and CV) to this json')
 args = p.parse_args()
 
@@ -304,6 +306,36 @@ if args.mode == 'val':
                   f'(in-half {b[0]:.4f}) | held-out half R@10 {h[fold == f].mean():.4f}')
         SEL[0] = np.arange(n_eval)
         print(f'CV2 held-out R@10 {oof.mean():.4f}  (in-sample best {best[0]:.4f})')
+    if args.assign_diag:
+        import assign_lib as AL
+        vrows = np.arange(n_eval)
+        a0, t0 = best[1]['a'], best[1]['t']
+        print(f'== ASSIGN diag on the best fused score (w {best[1]["w"]}); column steps over val+test rows as in '
+              f'the pipeline; lock/Hungarian population = val rows only (val golds are 1:1)')
+        grid = [(a_, t_, k_) for k_ in (1, 2, 3, 5) for a_ in (0.4, 0.6, 0.8, 1.0) for t_ in (0.5, 0.7, 1.0)]
+        H = {}
+        for g_ in grid:
+            H[g_] = AL.top10_hits(AL.sinkhorn(F_, C, valid, N, *g_), C, valid, gold, vrows)
+        for k_ in (1, 2, 3, 5):
+            bk = max((g_ for g_ in grid if g_[2] == k_), key=lambda g_: H[g_].mean())
+            print(f'  sinkhorn k={k_}: best a {bk[0]} t {bk[1]} -> val R@10 {H[bk].mean():.4f}')
+        fold = np.random.default_rng(0).permutation(n_eval) % 2
+        for name, sub in (('1-step only (current)', [g_ for g_ in grid if g_[2] == 1]), ('k in 1..5', grid)):
+            oof = np.zeros(n_eval, bool)
+            for f in (0, 1):
+                tr = fold != f
+                bg = max(sub, key=lambda g_: H[g_][tr].mean())
+                oof[fold == f] = H[bg][fold == f]
+            print(f'  CV2 held-out R@10, search over {name}: {oof.mean():.4f}')
+        final = AL.sinkhorn(F_, C, valid, N, a0, t0, 1)
+        AL.report(f'pipeline score (invs a {a0} t {t0})', final, C, valid, gold, vrows, N)
+        trows = np.arange(n_eval, nq)
+        if len(trows):
+            print('  test rows (no labels): how much would a lock change test lists?')
+            for fr in (0.1, 0.2, 0.3, 0.5):
+                _, nl, touched, mut = AL.lock(final, C, valid, trows, fr, N)
+                print(f'     test lock {fr:.1f}: mutual top-1 {mut:.3f}, locked {nl}, test rows whose list loses an item '
+                      f'{touched:.3f}')
     if args.hits_out:
         json.dump(dict(in_sample=in_hits.astype(int).tolist(), cv=None if oof is None else oof.astype(int).tolist(),
                        best=best[1], names=names), open(args.hits_out, 'w'))
