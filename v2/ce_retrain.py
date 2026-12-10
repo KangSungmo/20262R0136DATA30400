@@ -37,6 +37,8 @@ p.add_argument('--exclude_train_gold', type=int, default=0, help='1: never use a
 p.add_argument('--neg_cap', type=int, default=0, help='>0: a catalog item may be used as a HARD negative at most this '
                'many times over all queries (ce_r1 showed items trained 4x+ get an item-level popularity penalty)')
 p.add_argument('--neg_invfreq', type=int, default=0, help='1: inside the pool, sample items with prob ~ 1/(1+times used)')
+p.add_argument('--negs_only', type=int, default=0, help='1: build + save negs.npz, print the fill stats and exit (CPU, '
+               'seconds) -> check a negative design before spending GPU')
 p.add_argument('--lr', type=float, default=1e-5)
 p.add_argument('--epochs', type=int, default=1)
 p.add_argument('--micro', type=int, default=2, help='queries per forward')
@@ -139,6 +141,8 @@ else:
     say(f'hard-negative slots {hs}: from CE ranks {args.hard_lo}-{args.hard_hi} {n_pool / hs:.3f} | from deeper ranks '
         f'{n_deep / hs:.3f} | random fill {(hs - n_pool - n_deep) / hs:.3f} | cap {args.neg_cap} invfreq {args.neg_invfreq} | '
         f'max uses of one item {uses.max()} | items used {int((uses > 0).sum())} | uses>=4: {int((uses >= 4).sum())}')
+if args.negs_only:
+    print('NEGS_ONLY: saved', neg_path, '- no training'); raise SystemExit(0)
 
 # ---------------------------------------------------------------- aspect targets (notebook rules)
 RUN = os.path.join(ROOT, 'data304_outputs')
