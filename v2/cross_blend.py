@@ -43,11 +43,14 @@ is_val = np.array([str(s) == 'train' for s in A['split']])
 gold = np.array([ix[train[int(q)]['item_id']] if v else -2 for q, v in zip(A['qidx'], is_val)])
 inl = (cands == gold[:, None]).any(1) & is_val
 print('rows', len(cands), 'val rows', int(is_val.sum()), 'gold in list', int(inl.sum()))
-m = valid & is_val[:, None]
-print('per-query z corr old vs new: %.4f' % np.corrcoef(Zo[m], Zn[m])[0, 1])
+m = valid
+print('per-query z corr old vs new (all rows): %.4f' % np.corrcoef(Zo[m], Zn[m])[0, 1])
+HAS_VAL = bool(is_val.any())  # test files: no labels, only write the blend
 
 
 def report(Z, tag):
+    if not HAS_VAL:
+        return np.zeros(len(Z), bool)
     order = np.argsort(-Z, 1)
     rank = np.argmax(np.take_along_axis(cands, order, 1) == gold[:, None], 1) + 1
     hit = inl & (rank <= 10)
@@ -60,7 +63,8 @@ h_new = report(Zn, 'new')
 for w in args.w:
     Z = (1 - w) * Zo + w * Zn
     h = report(Z, f'blend w={w:g}')
-    print(f'   vs old: won {int((h & ~h_old).sum())} lost {int((h_old & ~h).sum())}')
+    if HAS_VAL:
+        print(f'   vs old: won {int((h & ~h_old).sum())} lost {int((h_old & ~h).sum())}')
     out = f'{args.out_prefix}_w{int(round(w * 100)):02d}.npz'
     np.savez(out, split=A['split'], qidx=A['qidx'], cands=cands,
              scores=np.where(valid, Z, -1e9).astype(np.float32), done=np.ones(len(cands), bool))
