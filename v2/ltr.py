@@ -11,7 +11,7 @@ Model: LightGBM lambdarank, 5-fold over val queries (out-of-fold R@10 is the hon
 inner 20% of each training fold. Test: one model on all val, rounds = median of the folds' best iterations.
   python ltr.py
 """
-import argparse, csv, json, os
+import argparse, csv, json, os, re
 import numpy as np, lightgbm as lgb
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
@@ -67,7 +67,8 @@ Pi = np.load(args.item_cat)['P']
 
 def load(path, split):
     z = np.load(path)
-    names = [str(n) for n in z['names']]
+    # the dense file differs by split (dense_val.npz for val, dense_full.npz for test): same role, one name
+    names = [re.sub(r'^dense_.*?\.npz', 'dense', str(n)) for n in z['names']]
     X = z['X']
     qi = z['qidx']
     Pq = (G['train_P'] if split == 'train' else G['test_P'])[qi]          # (n, K)
