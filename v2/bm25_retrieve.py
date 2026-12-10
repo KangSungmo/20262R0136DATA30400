@@ -10,7 +10,10 @@ stem = Stemmer.Stemmer('english')
 ret = bm25s.BM25(k1=1.2, b=0.75)
 ret.index(bm25s.tokenize([doc_text(c) for c in cat], stopwords='en', stemmer=stem, show_progress=False))
 out = {}
+SPLITS = os.environ.get('BM25_SPLITS', 'train,test').split(',')   # BM25_SPLITS=test: only the query file
 for name, Q in [('train', train), ('test', test)]:
+    if name not in SPLITS:
+        continue
     qt = bm25s.tokenize([query_text(q) for q in Q], stopwords='en', stemmer=stem, show_progress=False)
     res, sc = ret.retrieve(qt, k=K, n_threads=os.cpu_count())
     out[name + '_idx'] = res.astype(np.int32)

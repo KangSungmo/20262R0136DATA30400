@@ -28,6 +28,8 @@ p.add_argument('--known_feat', default='median', choices=['median', 'kde'],
                     'kernel density of the product\'s five train-review dates (uses all dates, not only the medians)')
 p.add_argument('--kde_b', type=float, default=1.0, help='kernel width (years) of --known_feat kde')
 p.add_argument('--out', default='')
+p.add_argument('--holdout_val', type=int, default=0, help='test mode: 1 = learn nothing from the 2k val products '
+               '(use when the query file IS the val split, i.e. the rehearsal), so their review dates stay unseen')
 p.add_argument('--queries', default='', help='test mode: query json to use instead of test_queries.json '
                '(same format; the union file must have been built from the same file)')
 p.add_argument('--doc_emb', default='', help='dense npz with doc_emb: adds a second era model (ridge on product '
@@ -51,7 +53,7 @@ year = lambda q: np.array([r['timestamp'] for r in q['reviews']], np.float64) / 
 TS_tr = np.stack([year(q) for q in train]); TS_te = np.stack([year(q) for q in test])
 q_item = np.array([item_index[q['item_id']] for q in train])
 # products whose reviews we may learn from: split-train in val mode (val products stay unseen), all train in test mode
-fit = np.array([args.mode == 'test' or q['query_id'] in tr_ids for q in train])
+fit = np.array([(args.mode == 'test' and not args.holdout_val) or q['query_id'] in tr_ids for q in train])
 rng = np.random.default_rng(42)
 
 # ---- era model: product text -> median review year ----

@@ -22,7 +22,8 @@ def set_seed(seed=42):
 def load_all():
     cat = json.load(open(os.path.join(DATA_DIR, 'catalog.json')))
     train = json.load(open(os.path.join(DATA_DIR, 'train_gold.json')))
-    test = json.load(open(os.path.join(DATA_DIR, 'test_queries.json')))
+    # QUERIES=/path/to/queries.json runs the whole pipeline on another query file (same format as test_queries.json)
+    test = json.load(open(os.environ.get('QUERIES') or os.path.join(DATA_DIR, 'test_queries.json')))
     return cat, train, test
 
 
