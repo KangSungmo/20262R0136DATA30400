@@ -99,6 +99,8 @@ variants = {
     'lambdarank': dict(objective='lambdarank', feats=[i for i in range(F) if i not in CAT]),
     'lambdarank_cat': dict(objective='lambdarank', feats=list(range(F))),
     'xendcg_cat': dict(objective='rank_xendcg', feats=list(range(F))),
+    # without the already-fused scores: the model has to build the combination itself from the raw signals
+    'lambdarank_raw_cat': dict(objective='lambdarank', feats=[i for i in range(F) if names[i] not in ('final', 'fused')]),
 }
 PARAMS = dict(learning_rate=0.03, num_leaves=15, min_data_in_leaf=100, feature_fraction=0.8, bagging_fraction=0.8,
               bagging_freq=1, lambda_l2=1.0, metric='ndcg', eval_at=[10], lambdarank_truncation_level=20,
