@@ -34,6 +34,9 @@ p.add_argument('--n_rand', type=int, default=2)
 p.add_argument('--dup_jacc', type=float, default=0.8)
 p.add_argument('--exclude_train_gold', type=int, default=0, help='1: never use a train gold item (another query\'s answer) '
                'as a hard negative (variant B: keeps the CE\'s lean toward train golds, which can be test answers)')
+p.add_argument('--neg_cap', type=int, default=0, help='>0: a catalog item may be used as a HARD negative at most this '
+               'many times over all queries (ce_r1 showed items trained 4x+ get an item-level popularity penalty)')
+p.add_argument('--neg_invfreq', type=int, default=0, help='1: inside the pool, sample items with prob ~ 1/(1+times used)')
 p.add_argument('--lr', type=float, default=1e-5)
 p.add_argument('--epochs', type=int, default=1)
 p.add_argument('--micro', type=int, default=2, help='queries per forward')
@@ -93,7 +96,10 @@ else:
     groups = np.zeros((len(qidx), G), np.int64)
     n_dup = n_short = n_traingold = 0
     train_gold_items = {ITEM_TO_IDX[r['item_id']] for r in train}
-    for r in range(len(qidx)):
+    uses = np.zeros(len(ITEM_IDS), np.int64)
+    n_pool = n_deep = 0
+    order = rng.permutation(len(qidx)) if (args.neg_cap or args.neg_invfreq) else range(len(qidx))
+    for r in order:
         gold = ITEM_TO_IDX[train[qidx[r]]['item_id']]
         neg = [int(d) for d in C[r][np.argsort(-S[r], kind='stable')] if d != gold]
         ok = []
@@ -105,11 +111,19 @@ else:
             if args.exclude_train_gold and d in train_gold_items:
                 continue
             ok.append(d)
-        pool = ok[args.hard_lo - 1:args.hard_hi]
-        hard = list(rng.choice(pool, min(args.n_hard, len(pool)), replace=False)) if pool else []
-        rest = [d for d in ok[args.hard_hi:] if d not in hard]  # pool too small: next CE ranks
+        capok = (lambda d: uses[d] < args.neg_cap) if args.neg_cap else (lambda d: True)
+        pool = [d for d in ok[args.hard_lo - 1:args.hard_hi] if capok(d)]
+        if pool and args.neg_invfreq:
+            pw = 1.0 / (1.0 + uses[pool]); pw = pw / pw.sum()
+            hard = list(rng.choice(pool, min(args.n_hard, len(pool)), replace=False, p=pw))
+        else:
+            hard = list(rng.choice(pool, min(args.n_hard, len(pool)), replace=False)) if pool else []
+        n_pool += len(hard)
+        rest = [d for d in ok[args.hard_hi:] if d not in hard and capok(d)]  # pool too small/capped: next CE ranks
         while len(hard) < args.n_hard and rest:
-            hard.append(rest.pop(0)); n_short += 1
+            hard.append(rest.pop(0)); n_short += 1; n_deep += 1
+        for d in hard:
+            uses[d] += 1
         excl = {gold, *hard}
         while len(hard) < args.n_hard + args.n_rand:
             d = int(rng.integers(len(ITEM_IDS)))
@@ -121,6 +135,10 @@ else:
     say(f'negatives: {len(qidx)} queries x ({args.n_hard} hard CE ranks {args.hard_lo}-{args.hard_hi} + {args.n_rand} random)'
         f' | near-duplicates dropped {n_dup} | filled from lower ranks {n_short} | hard negs that are train gold items '
         f'{n_traingold / max(1, len(qidx) * args.n_hard):.3f} | saved {neg_path}')
+    hs = len(qidx) * args.n_hard
+    say(f'hard-negative slots {hs}: from CE ranks {args.hard_lo}-{args.hard_hi} {n_pool / hs:.3f} | from deeper ranks '
+        f'{n_deep / hs:.3f} | random fill {(hs - n_pool - n_deep) / hs:.3f} | cap {args.neg_cap} invfreq {args.neg_invfreq} | '
+        f'max uses of one item {uses.max()} | items used {int((uses > 0).sum())} | uses>=4: {int((uses >= 4).sum())}')
 
 # ---------------------------------------------------------------- aspect targets (notebook rules)
 RUN = os.path.join(ROOT, 'data304_outputs')
