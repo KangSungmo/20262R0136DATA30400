@@ -28,6 +28,8 @@ p.add_argument('--known_feat', default='median', choices=['median', 'kde'],
                     'kernel density of the product\'s five train-review dates (uses all dates, not only the medians)')
 p.add_argument('--kde_b', type=float, default=1.0, help='kernel width (years) of --known_feat kde')
 p.add_argument('--out', default='')
+p.add_argument('--queries', default='', help='test mode: query json to use instead of test_queries.json '
+               '(same format; the union file must have been built from the same file)')
 p.add_argument('--doc_emb', default='', help='dense npz with doc_emb: adds a second era model (ridge on product '
                'embeddings) and blends it with the TF-IDF one on out-of-fold predictions')
 p.add_argument('--era_out', default=os.path.join(OUT_DIR, 'era_pred'))
@@ -39,6 +41,9 @@ from sklearn.model_selection import KFold
 from scipy.sparse import hstack, csr_matrix
 
 cat, train, test = load_all()
+if args.queries:
+    test = json.load(open(args.queries))
+    print('queries from', args.queries, len(test))
 N = len(cat)
 item_index = {c['item_id']: i for i, c in enumerate(cat)}
 tr_ids, va_ids = load_split()
