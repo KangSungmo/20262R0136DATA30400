@@ -41,6 +41,9 @@ p.add_argument('--attn', nargs='*', default=[], help='attention-reranker score f
 p.add_argument('--cands_tag', default='', help='suffix for saved candidate files, e.g. _top100 -> val_cands_top100.npz')
 p.add_argument('--save_union', default='',
                help='write the whole candidate union + final fused score (input of attn_rerank.py)')
+p.add_argument('--dump_feats', default='', help='write per-candidate features of the final ranking (top --dump_k) '
+               'for ltr.py: val rows in val mode, test rows in test mode')
+p.add_argument('--dump_k', type=int, default=100)
 p.add_argument('--funnel', type=int, default=1, help='val: print gold recall@k of the fused ranking (experiment A0)')
 args = p.parse_args()
 
@@ -253,6 +256,32 @@ def fused(w):
     return base
 
 
+def dump_feats(P_, n_rows, path):
+    """Per (query, candidate) features of the top --dump_k of the final ranking, for a learning-to-rank model."""
+    w_, a_, t_ = P_['w'], P_['a'], P_['t']
+    F_ = fused(w_)
+    fin = inv_softmax(F_, a_, t_)
+    o = np.argsort(-np.where(valid, fin, -np.inf)[:n_rows], 1)[:, :args.dump_k]
+    take = lambda X: np.take_along_axis(np.where(valid[:n_rows], X[:n_rows], np.nan), o, 1)
+    cols, fn = [], []
+    def add(name, X):
+        cols.append(take(X).astype(np.float32)); fn.append(name)
+    add('final', fin); add('fused', F_)
+    for n_, f_ in zip(names, feats):
+        add(n_, f_)
+        add(n_ + '_invs', inv_softmax(f_, a_, t_))
+        rk = np.argsort(np.argsort(-np.where(valid, f_, -np.inf)[:n_rows], 1), 1).astype(np.float32)
+        cols.append(np.take_along_axis(rk, o, 1)); fn.append(n_ + '_rank')
+    if cross_rows:
+        add('has_cross', has.astype(np.float32))
+    Xd = np.stack(cols, -1)
+    extra = dict(gold=gold.astype(np.int32)) if n_eval else {}
+    np.savez(path, split=np.array([s_ for s_, _ in src[:n_rows]]), qidx=np.array([i_ for _, i_ in src[:n_rows]]),
+             cands=np.take_along_axis(Cs[:n_rows], o, 1).astype(np.int32), X=np.nan_to_num(Xd, nan=-10.0),
+             names=np.array(fn), params=json.dumps(dict(P_, names=names)), **extra)
+    print('dumped features', path, Xd.shape, fn)
+
+
 if args.mode == 'val':
     print('candidate recall (gold in union):', float(np.mean([g in C[r] for r, g in enumerate(gold)])))
     for n, f in zip(names, feats):
@@ -309,9 +338,13 @@ if args.mode == 'val':
                  base=np.where(valid[:n_eval], sc, 0).astype(np.float32), gold=gold.astype(np.int32))
         print('saved union', args.save_union, Cs[:n_eval].shape)
     json.dump(dict(best[1], names=names, val_recall10=best[0]), open(args.params, 'w'), indent=1)
+    if args.dump_feats:
+        dump_feats(best[1], n_eval, args.dump_feats)
 else:
     P = json.load(open(args.params))
     final = inv_softmax(fused(P['w']), P['a'], P['t'])
+    if args.dump_feats:
+        dump_feats(P, nq, args.dump_feats)
     t10 = top10(final)
     out = args.out or os.path.join(OUT_DIR, 'submission.csv')
     with open(out, 'w', newline='') as f:
