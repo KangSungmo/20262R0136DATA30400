@@ -205,8 +205,8 @@ res = model.load_state_dict(state, strict=False)
 assert not [k for k in res.missing_keys if not k.startswith('aspect_heads')], res.missing_keys
 assert not res.unexpected_keys, res.unexpected_keys
 if not has_aspect and args.aspect_w:
-    say('WARNING: checkpoint has no aspect heads -> aspect loss off (--aspect_w 0)')
-    args.aspect_w = 0.0
+    raise SystemExit('checkpoint has no aspect heads: the notebook loss needs them. Pass a checkpoint with '
+                     'aspect_heads.* (e.g. --aspect_ckpt from the full epoch_02.pt) or explicitly --aspect_w 0')
 model.to(dev)
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01, foreach=False)
 amp = (lambda: torch.autocast('cuda', dtype=torch.bfloat16)) if dev == 'cuda' else (lambda: torch.autocast('cpu', enabled=False))
