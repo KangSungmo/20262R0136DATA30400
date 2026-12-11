@@ -47,6 +47,10 @@ V1_BUILTIN = {'6e5e9cbb400323f30037066097b6717de92b6ab066482123e628218d23cf8af4'
 EXCLUDE_DEFAULT = {'*_smoke/*': '16-query smoke test of ce_retrain (not a result)',
                    'hf/*': 'Hugging Face download cache of public models (roberta-base, bert-base-uncased): re-download'}
 V1_SOURCES = {'cross_epoch02_weights.pt', 'ce_epoch02.pt', 'be_rr01_model.tar', 'be_rr01_doc_emb.npz', 'ce_r2.pt'}
+KEY_FILES = ['lw_lw1/weights.pt', 'lw_lw1/tokenizer/*', 'cross_epoch02_weights.pt', 'dense_val_rr01_model/*',
+             'dense_val_rr01.npz', 'dense_full.npz', 'bm25_topk.npz', 'rev_topk.npz', 'union_val_final.npz',
+             'union_test_final.npz', 'train_cross_top50.npz', 'val_cross*.npz', 'test_cross*.npz', 'era_dump*.npz',
+             'fuse_params_*.json', 'submission*.csv', 'gpt_memo*/*', 'gpt_pilot/*', 'ce_r1/weights.pt', 'ce_r2/weights.pt']
 SHOW = min(SMALL, 20 * 2**20)          # report lists kept files of this size one by one
 SECONDARY = ('backup_w', 'release')          # if a hard link lives here and elsewhere, keep the other path
 
@@ -294,6 +298,11 @@ def plan():
         L.append(f'  [{why}] {hsize(s):>7}  {os.path.relpath(full, ROOT)}/')
     for l in links:
         L.append(f'  [symlink, not followed] {os.path.relpath(l, ROOT)} -> {os.readlink(l)}')
+    L.append('== key files for continuing elsewhere (listwise, test scoring, fusion, era) ==')
+    kept = {e['path'] for e in keep}
+    for k in KEY_FILES:
+        hits = sorted(p for p in kept if p.endswith('/v2_outputs/' + k) or fnmatch.fnmatch(p, '*/v2_outputs/' + k))
+        L.append(f'  {"kept   " if hits else "MISSING"} {k}' + (f'  ({len(hits)} files: {hits[0]}{" ..." if len(hits) > 1 else ""})' if hits else ''))
     rep = '\n'.join(L)
     open(os.path.join(LOGDIR, 'backup_plan.txt'), 'w').write(rep + '\n')
     say(rep)
