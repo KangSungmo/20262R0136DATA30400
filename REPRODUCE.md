@@ -1,7 +1,7 @@
 # Reproducing the submission
 
 > **Draft status.** Items marked **[PENDING]** depend on things still open (weight upload, final fusion
-> parameters, GPT log upload). Remove this note when they are filled in.
+> parameters). Remove this note when they are filled in.
 
 Task: for each query (5 reviews of one product) rank the 50,000 catalog products; metric Recall@10.
 All code for the final system is in `v2/`. The notebooks in the repository root are the earlier ColBERT
@@ -14,7 +14,8 @@ experiments; one of them trained the cross-encoder checkpoint the final system s
 | Data: `catalog.json`, `train_gold.json`, `test_queries.json` | repo root (git) | 190 MB |
 | 18k / 2k product-disjoint train/val split, seed 42 | `data304_outputs/split.json` (git) | 0.3 MB |
 | GPT-4o mini product aspect labels | `data304_outputs/metadata_aspects.json` (git) | 15 MB |
-| GPT-4o mini prompts, raw requests/responses, call log **[PENDING upload]** | `data304_outputs/llm/` (git) | |
+| GPT-4o mini prompts, raw requests/responses, call log | `data304_outputs/llm/*.jsonl.gz` (git) | 23 MB |
+| Executed notebooks (with outputs) of the CE lineage | `data304_outputs/run_notebooks/` (git) | 3.6 MB |
 | Fusion parameters tuned on val **[PENDING: final file]** | `v2/params/*.json` (git) | KB |
 | Bi-encoder "BE" weights (ModernBERT-base, fine-tuned) | GitHub Release `v1.0`: `be_rr01_model.tar` | ~0.6 GB |
 | Cross-encoder "CE" weights (ModernBERT-base, fine-tuned, `epoch_02`) | GitHub Release `v1.0`: `ce_epoch02.pt` | ~0.6 GB |
@@ -131,12 +132,15 @@ TAG=ce_r2 CE_ARGS="--neg_cap 2 --aspect_w 0" bash run_ce_retrain.sh   # ~4 h, wr
 
 * One use only: product aspect extraction from **catalog metadata** (title, store, features, description;
   truncated to 200/100/700/900 characters). No review text is ever sent.
-* Model `gpt-4o-mini`, temperature 0, JSON output, 64 products per request (50,000 products -> 782 base requests).
+* Model `gpt-4o-mini`, temperature 0, JSON output, 64 products per request (782 full batches + a few partial batches from resumed runs = 785 requests).
 * System prompt: `SYSTEM_PROMPT` in `DATA304_ColBERT_MultiAspect.ipynb` (aspect extraction cell).
-* Logs: `data304_outputs/llm/llm_attempts.jsonl` (one line per API call, written before the call),
-  `llm_inputs.jsonl`, `llm_outputs.jsonl`; result: `data304_outputs/metadata_aspects.json`.
-* `python v2/llm_audit.py` prints the call count (limit 1000) and checks that no request contains review text.
-  **[PENDING: call count]**
+* Logs (gzipped): `data304_outputs/llm/llm_attempts.jsonl.gz` (one line per API call, written before the call),
+  `llm_inputs.jsonl.gz` (request messages), `llm_outputs.jsonl.gz` (raw responses + token usage); result:
+  `data304_outputs/metadata_aspects.json`.
+* **785 API calls** in total (785 base requests, 0 retries; limit 1000), covering all 50,000 products;
+  12,397,984 prompt + 4,501,432 completion tokens.
+* `python v2/llm_audit.py` recomputes these numbers and checks that no request contains review text
+  (only catalog fields; 3,000 random review snippets searched in all requests: 0 found).
 
 ## 6. Validation numbers to expect
 
