@@ -11,7 +11,7 @@ Idea: lwx already orders the top-20 well; a small head looks at lwx's own per-ca
                   Check: the recomputed val logits must equal lw_lwx/val_scores_k20.npz (PH_FEATS_REPRO).
   --stage heads   GPU or CPU. Builds pairs, trains V1 / V2 / V3, evaluates on val 2k (prints PH_EVAL lines).
                     pairs : (gold, rival) for every top-20 rival of a train query whose gold is in its top-20;
-                            rival dropped when TF-IDF cosine(gold text, rival text) >= --tfidf_max (indistinguishable);
+                            optional, default OFF: rival dropped when TF-IDF cosine to the gold >= --tfidf_max;
                             each product used as a rival at most --cap times (default: 99th percentile of its count)
                     V1    : antisymmetric pairwise logit m(vA - vB) - m(vB - vA), BCE, A/B order random
                     V2    : V1 + (rival, rival) pairs with target 0.5 (tie), as many as gold pairs
@@ -41,7 +41,7 @@ p.add_argument('--perms', type=int, default=2)
 p.add_argument('--bs', type=int, default=16)
 p.add_argument('--limit', type=int, default=0, help='smoke: first N train and N val queries')
 p.add_argument('--feat', default='cross', choices=['cross', 'pooled', 'both'])
-p.add_argument('--tfidf_max', type=float, default=0.40)
+p.add_argument('--tfidf_max', type=float, default=0.0, help='0 = OFF (default). >0: drop a rival whose product-text TF-IDF cosine to the gold is >= this (a blind check on 60 val pairs found the rule does not separate indistinguishable pairs, AUC .50)')
 p.add_argument('--cap', type=int, default=0, help='0 = 99th percentile of the per-product rival count')
 p.add_argument('--hidden', type=int, default=256)
 p.add_argument('--dropout', type=float, default=0.1)
@@ -278,7 +278,7 @@ def make_pairs(C, G, inlist, rng):
         for j in range(K):
             if j == gpos[qi]:
                 continue
-            if cs[qi, j] >= args.tfidf_max:
+            if args.tfidf_max > 0 and cs[qi, j] >= args.tfidf_max:
                 dropped += 1; continue
             gp.append((qi, gpos[qi], j))
     gp = np.array(gp, np.int64).reshape(-1, 3)
@@ -405,7 +405,7 @@ def train_resid(X, L, C, G, inlist, cosg, tag):
     Xg = torch.tensor(X, device=dev)
     Lz = (L - L.mean(1, keepdims=True)) / (L.std(1, keepdims=True) + 1e-9)
     Lg = torch.tensor(Lz, device=dev, dtype=torch.float32)
-    mask = torch.tensor(cosg >= args.tfidf_max, device=dev)
+    mask = torch.tensor((cosg >= args.tfidf_max) if args.tfidf_max > 0 else np.zeros_like(cosg, bool), device=dev)
     mask[torch.arange(len(C), device=dev), gpos] = False             # the gold itself stays
     net = Resid().to(dev); opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
 
