@@ -4,7 +4,8 @@
 Default = keep everything. A file is left out only for a reason this script can check, and every left-out file
 is listed with its reason in the plan report:
   in_git      tracked by git and identical to the committed version (it is on GitHub already)
-  on_v1.0     sha256 equals an asset of the v1.0 release (v2/params/RELEASE_v1.0_SHA256SUMS)
+  on_v1.0     only with SKIP_V1=1: sha256 equals an asset of the v1.0 release. Default keeps them, so one
+              release restores everything (copies in release/ are still dropped as identical copies)
   resume      <dir>/last.pt next to <dir>/weights.pt (optimizer state of a finished run; the model is weights.pt).
               Its small tensors (heads, norms, biases <= 2M numbers) and non-tensor fields (step, args) are
               still extracted into small_files as <path>.parts.pt.
@@ -219,7 +220,7 @@ def plan():
         elif e['size'] in blob_by_size and e['size'] > 4096 and git_blob(full) in blob_by_size[e['size']]:
             e['skip'] = 'in_git'; e['why'] = 'same content as a tracked file'
             continue
-        if v1 and (base in V1_SOURCES or e['path'].startswith('release/')):
+        if v1 and os.environ.get('SKIP_V1') == '1' and (base in V1_SOURCES or e['path'].startswith('release/')):
             s = e.get('sha256') or sha256(full)
             if s in v1:
                 e['skip'] = 'on_v1.0'; e['why'] = 'sha256 = v1.0 asset ' + v1[s]; e['sha256'] = s
@@ -239,7 +240,7 @@ def plan():
         if 'skip' in e or '/dense_val_rr01_model/' not in '/' + e['path']:
             continue
         rel = [x for x in entries if x.get('skip') == 'on_v1.0' and x['why'].endswith('be_rr01_model.tar')]
-        if rel:
+        if rel and os.environ.get('SKIP_V1') == '1':
             e['skip'] = 'on_v1.0'; e['why'] = 'inside be_rr01_model.tar (v1.0), tar ' + rel[0]['path']; e.pop('kind', None)
 
     for e in entries:
