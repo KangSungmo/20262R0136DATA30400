@@ -7,6 +7,7 @@
 #   UNION=<union npz of that ranking> BASE=<its submission csv> BASE_TAG=<short name> ERA_ARGS="<its era flags>" ...
 #   (files then carry _<BASE_TAG>: era_dump_test_<BASE_TAG>.npz, <TAG>_test_scores_<BASE_TAG>.npz, submission_<TAG>_<BASE_TAG>_*.csv)
 #   PERMS=1 halves the GPU time (one candidate order instead of two averaged).
+#   DUMP_ONLY=1 stops after the CPU step (writes the dump of the base ranking; the scoring can then run on another machine).
 # Resumable: listwise scoring continues from v2_outputs/<TAG>_test_scores*.partial.npz.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -30,6 +31,9 @@ echo "== 1/3 dump of the test ranking (CPU) $(date)"
     --dump $DUMP --era_out $O/era_pred_lwtest$BT --out $O/lwtest_base_check$BT.csv 2>&1 | grep -E "^ERA test|wrote|Error|Traceback"
 if [ -f $O/lwtest_base_check$BT.csv ] && [ -f $BASE ]; then
   cmp -s $BASE $O/lwtest_base_check$BT.csv && echo "LW_TEST_REPRO OK: the dumped ranking is the $(basename $BASE) ranking" || { echo "LW_TEST_REPRO DIFF: the dump is not the ranking of $BASE"; exit 1; }
+fi
+if [ "${DUMP_ONLY:-0}" = 1 ]; then
+  ls -l $DUMP; echo "RUN_LW_TEST DUMP_ONLY DONE $(date)"; exit 0      # CPU part only: the GPU scoring runs elsewhere
 fi
 echo "== 2/3 listwise scores for the top-$K of every test query (GPU) $(date)"
 [ -f $SC ] || python listwise_rerank.py --tag $TAG --score_dump $DUMP --score_out $SC --score_k $K --eval_perms ${PERMS:-2} ${LW_ARGS:-}
