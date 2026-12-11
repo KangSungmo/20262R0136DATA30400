@@ -42,6 +42,10 @@ p.add_argument('--eval_k', type=int, nargs='+', default=[20, 30], help='val list
 p.add_argument('--eval_perms', type=int, default=2, help='candidate orders averaged at evaluation')
 p.add_argument('--eval_bs', type=int, default=4)
 p.add_argument('--save_every', type=int, default=300)
+p.add_argument('--stop_patience', type=int, default=0, help='0 = off. Stop the training after this many val evaluations in a row '
+               'that show no progress over the start of this run (see LW_TRACK lines); the model at that step is saved as usual')
+p.add_argument('--stop_min_alone', type=float, default=0.004, help='progress = listwise alone R@10 above the start by at least this')
+p.add_argument('--stop_min_comb', type=float, default=0.002, help='... or prior + listwise R@10 (2-fold) above the start by at least this')
 p.add_argument('--limit', type=int, default=0, help='smoke test: first N train queries and N val queries')
 p.add_argument('--eval_only', type=int, default=0, help='1: load lw_<tag>/weights.pt and only evaluate')
 p.add_argument('--no_grad_ckpt', action='store_true')
@@ -248,8 +252,38 @@ def score_val(K, ckpt=''):
     return out
 
 
-def evaluate(K, label):
+TRACK_F = os.path.join(OUT, 'track.json')
+TRACK = []                                                                   # one entry per val evaluation of the FIRST --eval_k
+
+
+def track(step, K, alone, lw_only, base_only, either, comb, base):
+    """Is more training teaching the model something the rest of the pipeline does not already get right?
+    'listwise only' = queries the listwise score alone puts in the top-10 while the prior misses them."""
+    global TRACK
+    TRACK = [e for e in TRACK if e['step'] < step] + [dict(step=int(step), K=int(K), alone=float(alone), lw_only=float(lw_only),
+                                                             base_only=float(base_only), either=float(either), comb=float(comb), base=float(base))]
+    json.dump(TRACK, open(TRACK_F, 'w'))
+    e0, e = TRACK[0], TRACK[-1]
+    say(f"LW_TRACK step {step} K={K}: listwise alone R@10 {e['alone']:.4f} ({e['alone'] - e0['alone']:+.4f} vs step {e0['step']}) | "
+        f"listwise hits where the prior misses {e['lw_only']:.4f} ({e['lw_only'] - e0['lw_only']:+.4f}) | prior hits where listwise misses "
+        f"{e['base_only']:.4f} | either hits {e['either']:.4f} | prior + listwise (2-fold) {e['comb']:.4f} = prior {e['comb'] - e['base']:+.4f} "
+        f"({e['comb'] - e0['comb']:+.4f} vs step {e0['step']})")
+
+
+def no_progress_streak():
+    e0, n = TRACK[0], 0
+    for e in reversed(TRACK[1:]):
+        if e['alone'] >= e0['alone'] + args.stop_min_alone or e['comb'] >= e0['comb'] + args.stop_min_comb:
+            break
+        n += 1
+    return n
+
+
+def evaluate(K, label, step=None):
     lw = score_val(K)
+    if step is not None:
+        np.savez(os.path.join(OUT, f'val_scores_k{K}_step{step}.npz'), qidx=v_q, cands=v_c[:, :K], prior=v_s[:, :K],
+                 listwise=lw.astype(np.float32), gold=v_gold)
     C, P = v_c[:, :K], v_s[:, :K].astype(np.float64)
     assert K >= 10                                                           # ranks beyond K never enter the top-10
     z = (lw - lw.mean(1, keepdims=True)) / (lw.std(1, keepdims=True) + 1e-9)
@@ -281,7 +315,11 @@ def evaluate(K, label):
             ' '.join(f'{w}:{v.mean():.4f}' for w, v in rn.items()) +
             f' | CV2 {cvn.mean():.4f} ({cvn.mean() - n0.mean():+.4f}) won {int((cvn & ~n0).sum())} lost {int((n0 & ~cvn).sum())}'
             f' | share at best w {share(Pn + bwn * z):.3f}, listwise alone {share(lw):.3f}')
+        if step is not None:
+            track(step, K, h_lw.mean(), (h_lw & ~n0).mean(), (n0 & ~h_lw).mean(), (h_lw | n0).mean(), cvn.mean(), n0.mean())
         return lw, cv.mean(), float(cvn.mean() - n0.mean())
+    if step is not None:
+        track(step, K, h_lw.mean(), (h_lw & ~h0).mean(), (h0 & ~h_lw).mean(), (h_lw | h0).mean(), cv.mean(), h0.mean())
     return lw, cv.mean(), float('nan')
 
 
@@ -335,8 +373,11 @@ if os.path.exists(last):
 say(f'LW train: {total} AdamW steps x {per_step} queries, list sizes {KS} used in turn (negatives from the CE top-{[pool_for(K) for K in KS]}), '
     f'queries per forward {[max(1, min(args.micro, args.max_cells // K)) for K in KS]}, seed {args.seed}, lr {args.lr}/{args.head_lr}, '
     f'review/candidate budget {args.rev_len}/{args.cand_len} tokens, device {dev}')
+if step0 > 0 and os.path.exists(TRACK_F):
+    TRACK = [e for e in json.load(open(TRACK_F)) if e['step'] <= step0]
 if step0 == 0:
-    evaluate(min(args.eval_k[0], v_c.shape[1]), 'step 0')
+    evaluate(min(args.eval_k[0], v_c.shape[1]), 'step 0', 0)
+stopped = 0
 model.train()
 t0 = time.time(); run_loss = run_acc = 0.0; run_n = 0; ntok = 0
 for step in range(step0, total):
@@ -373,18 +414,24 @@ for step in range(step0, total):
                     'step': done, 'total': total, 'k': args.k, 'k_mix': args.k_mix, 'seed': args.seed}, last + '.tmp')
         os.replace(last + '.tmp', last)
     if done % args.eval_every == 0 and done < total:
-        evaluate(min(args.eval_k[0], v_c.shape[1]), f'step {done}')
+        evaluate(min(args.eval_k[0], v_c.shape[1]), f'step {done}', done)
+        model.train()
+        if args.stop_patience and len(TRACK) > 1 and no_progress_streak() >= args.stop_patience:
+            say(f'LW_STOP at step {done}/{total}: {args.stop_patience} val evaluations in a row without progress over step {TRACK[0]["step"]} '
+                f'(listwise alone below +{args.stop_min_alone}, prior + listwise below +{args.stop_min_comb}). Saving the model of this step.')
+            stopped = done
+            break
 
 torch.save({'model_state_dict': model.state_dict(), 'args': vars(args)}, os.path.join(OUT, 'weights.pt'))
 tok.save_pretrained(os.path.join(OUT, 'tokenizer'))
 best, best_neutral = {}, {}
 for K in args.eval_k:
     K = min(K, v_c.shape[1])
-    lw, cvv, gain_n = evaluate(K, 'final')
+    lw, cvv, gain_n = evaluate(K, 'final', (stopped or total) if K == min(args.eval_k[0], v_c.shape[1]) else None)
     best[K] = float(cvv); best_neutral[K] = gain_n
     np.savez(os.path.join(OUT, f'val_scores_k{K}.npz'), qidx=v_q, cands=v_c[:, :K], prior=v_s[:, :K], listwise=lw.astype(np.float32),
              gold=v_gold)
-save_manifest('lw_' + args.tag, args, steps=total, val_cv_r10=best, val_neutral_gain=best_neutral, train_queries=int(len(t_q)))
+save_manifest('lw_' + args.tag, args, steps=stopped or total, planned_steps=total, track=TRACK, val_cv_r10=best, val_neutral_gain=best_neutral, train_queries=int(len(t_q)))
 if os.path.exists(last):
     os.remove(last)
 say('LW_FINAL', json.dumps(best), '| gain over the class-neutral prior', json.dumps(best_neutral), '| weights', os.path.join(OUT, 'weights.pt'))
