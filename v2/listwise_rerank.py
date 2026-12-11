@@ -39,6 +39,10 @@ p.add_argument('--save_every', type=int, default=300)
 p.add_argument('--limit', type=int, default=0, help='smoke test: first N train queries and N val queries')
 p.add_argument('--eval_only', type=int, default=0, help='1: load lw_<tag>/weights.pt and only evaluate')
 p.add_argument('--no_grad_ckpt', action='store_true')
+p.add_argument('--score_dump', default='', help='SCORE MODE: era_rerank.py --dump of any ranking (val or test queries). Loads '
+               'lw_<tag>/weights.pt, scores the top --score_k candidates of every query, writes --score_out, no training')
+p.add_argument('--score_out', default='')
+p.add_argument('--score_k', type=int, default=20)
 args = p.parse_args()
 
 set_seed(42)
@@ -53,7 +57,7 @@ def say(*a):
     print(s, flush=True); LOG.write(s + '\n'); LOG.flush()
 
 
-cat, train, _ = load_all()
+cat, train, test = load_all()
 N = len(cat)
 item_index = {c['item_id']: i for i, c in enumerate(cat)}
 tr_ids, va_ids = load_split()
@@ -76,12 +80,20 @@ for row, g in zip(t_c, t_gold):
     neg_pool.append(r)
 neg_pool = np.stack(neg_pool)
 gold_in = (t_c == t_gold[:, None]).any(1).mean()
-V = np.load(args.val_dump)
+SCORE = bool(args.score_dump)
+V = np.load(args.score_dump if SCORE else args.val_dump)
 v_q, v_c, v_s, v_gold = V['qidx'], V['cands'], V['score'], V['gold']
 vo = np.argsort(-v_s, 1)
 v_c = np.take_along_axis(v_c, vo, 1); v_s = np.take_along_axis(v_s, vo, 1)   # final (era) order
-assert all(train[q]['query_id'] in va_ids for q in v_q), 'val dump must hold only val queries'
-assert not (set(v_q.tolist()) & set(t_q.tolist())), 'val query inside the training lists'
+v_split = str(V['split'][0]) if SCORE else 'train'
+assert all(str(x) == v_split for x in V['split']), 'one dump = one query file'
+QS = test if v_split == 'test' else train                                    # the query file the dump rows point into
+if SCORE:
+    assert args.score_out and os.path.exists(os.path.join(OUT, 'weights.pt')), 'score mode needs --score_out and lw_<tag>/weights.pt'
+    assert args.score_k <= v_c.shape[1]
+else:
+    assert all(train[q]['query_id'] in va_ids for q in v_q), 'val dump must hold only val queries'
+    assert not (set(v_q.tolist()) & set(t_q.tolist())), 'val query inside the training lists'
 if args.limit:
     t_q, t_gold, neg_pool = t_q[:args.limit], t_gold[:args.limit], neg_pool[:args.limit]
     v_q, v_c, v_s, v_gold = v_q[:args.limit], v_c[:args.limit], v_s[:args.limit], v_gold[:args.limit]
@@ -111,13 +123,14 @@ def encode(texts, maxlen):
 
 
 t0 = time.time()
-need_items = np.unique(np.concatenate([neg_pool.ravel(), t_gold, v_c[:, :max(args.eval_k)].ravel()]))
+need_items = np.unique(v_c[:, :args.score_k]) if SCORE else np.unique(np.concatenate([neg_pool.ravel(), t_gold, v_c[:, :max(args.eval_k)].ravel()]))
 c_tok = dict(zip(need_items.tolist(), encode([item_text(cat[i]) for i in need_items], args.cand_len)))
-need_q = np.unique(np.concatenate([t_q, v_q]))
-r_flat = encode([clean(r['text']) or 'empty review' for q in need_q for r in train[q]['reviews']], args.rev_len)
+# score mode: only the dump's queries (indices into QS); otherwise train-file indices for both train and val lists
+need_q = np.unique(v_q) if SCORE else np.unique(np.concatenate([t_q, v_q]))
+r_flat = encode([clean(r['text']) or 'empty review' for q in need_q for r in QS[q]['reviews']], args.rev_len)
 q_tok, pos = {}, 0
 for q in need_q:
-    n_r = len(train[q]['reviews'])
+    n_r = len(QS[q]['reviews'])
     q_tok[int(q)] = r_flat[pos:pos + n_r]; pos += n_r
 say(f'LW tokens: {len(c_tok)} items, {len(q_tok)} queries, {time.time() - t0:.0f}s | mean candidate length '
     f'{np.mean([len(v) for v in c_tok.values()]):.0f}, mean query length {np.mean([sum(map(len, v)) for v in q_tok.values()]):.0f}')
@@ -184,20 +197,37 @@ def r10(S, C, gold):
 
 
 @torch.no_grad()
-def score_val(K):
+def score_val(K, ckpt=''):
+    """mean listwise logit of every candidate over --eval_perms random candidate orders.
+    ckpt (score mode): partial sums are saved every ~300 batches and a restarted run continues from there."""
     model.eval()
     n = len(v_q); out = np.zeros((n, K), np.float64)
     rng = np.random.default_rng(1234)
-    for _ in range(args.eval_perms):
+    start = (0, 0)
+    if ckpt and os.path.exists(ckpt):
+        z_ = np.load(ckpt)
+        if z_['out'].shape == out.shape and int(z_['n']) == n:
+            out, start = z_['out'].copy(), (int(z_['perm']), int(z_['b']))
+            say(f'LW_SCORE resuming from {ckpt}: order {start[0] + 1}, batch {start[1] // args.eval_bs}')
+    order = np.argsort([sum(map(len, q_tok[int(q)])) for q in v_q], kind='stable')          # length buckets
+    t0 = time.time(); nb = 0
+    for pi in range(args.eval_perms):
         perms = np.stack([rng.permutation(K) for _ in range(n)])
-        order = np.argsort([sum(map(len, q_tok[int(q)])) for q in v_q], kind='stable')      # length buckets
         for b in range(0, n, args.eval_bs):
+            if (pi, b) < start:
+                continue
             idx = order[b:b + args.eval_bs]
             I, M, S = build([(v_q[i], v_c[i, :K][perms[i]]) for i in idx])
             with torch.autocast(**amp):
                 lg = model(I, M, S, K).float().cpu().numpy()
             for i, l in zip(idx, lg):
                 out[i, perms[i]] += l / args.eval_perms
+            nb += 1
+            if ckpt and nb % 300 == 0:
+                np.savez(ckpt + '.tmp.npz', out=out, perm=pi, b=b + args.eval_bs, n=n); os.replace(ckpt + '.tmp.npz', ckpt)
+                left = (args.eval_perms - pi) * n - b
+                say(f'LW_SCORE order {pi + 1}/{args.eval_perms}, {b + len(idx)}/{n} queries, {(time.time() - t0) / nb / args.eval_bs:.3f} s/query, '
+                    f'ETA {left * (time.time() - t0) / nb / args.eval_bs / 60:.0f} min')
     model.train()
     return out
 
@@ -223,6 +253,25 @@ def evaluate(K, label):
         f' | R@1 at best w {top1(P + bw * z):.4f}')
     return lw, cv.mean()
 
+
+if SCORE:
+    model.load_state_dict(torch.load(os.path.join(OUT, 'weights.pt'), map_location='cpu')['model_state_dict'])
+    model.to(dev)
+    K = args.score_k
+    t0 = time.time()
+    part = args.score_out.replace('.npz', '') + '.partial.npz'
+    lw = score_val(K, part)
+    np.savez(args.score_out, split=V['split'][:len(v_q)], qidx=v_q, cands=v_c[:, :K], prior=v_s[:, :K], listwise=lw.astype(np.float32), gold=v_gold)
+    say(f'LW_SCORE wrote {args.score_out}: {len(v_q)} {v_split} queries x top-{K}, {args.eval_perms} orders, {time.time() - t0:.0f}s')
+    if (v_gold >= 0).any():
+        z_ = (lw - lw.mean(1, keepdims=True)) / (lw.std(1, keepdims=True) + 1e-9)
+        say('LW_SCORE check (gold known): prior R@10 %.4f | listwise alone %.4f | prior + 0.5*z %.4f' % (
+            r10(v_s[:, :K].astype(np.float64), v_c[:, :K], v_gold).mean(), r10(lw, v_c[:, :K], v_gold).mean(),
+            r10(v_s[:, :K] + 0.5 * z_, v_c[:, :K], v_gold).mean()))
+    if os.path.exists(part):
+        os.remove(part)
+    say('LW_SCORE DONE')
+    sys.exit(0)
 
 if args.eval_only:
     model.load_state_dict(torch.load(os.path.join(OUT, 'weights.pt'), map_location='cpu')['model_state_dict'])

@@ -25,14 +25,18 @@ import numpy as np
 from common import load_all, load_split, clean, doc_text, doc_text_dense, query_text, review_texts, OUT_DIR
 
 p = argparse.ArgumentParser()
-p.add_argument('--mode', required=True, choices=['plan', 'dry', 'call', 'eval'])
+p.add_argument('--mode', required=True, choices=['plan', 'dry', 'call', 'eval', 'coverage'])
+p.add_argument('--style', default='full', choices=['full', 'compact'], help='full: note of up to 30 words, requests of 40/80/120 '
+               'products. compact: keyword note of up to 12 words, requests of 120/160/200 products (can a final run afford '
+               'far more products per call?). Each style has its own folder and logs; both use the same queries and products')
+p.add_argument('--test_dump', default='', help='coverage mode: era_rerank.py --dump of the TEST ranking')
 p.add_argument('--dump', default=os.path.join(OUT_DIR, 'era_dump_val.npz'), help='era_rerank.py --dump of the val ranking')
-p.add_argument('--dir', default=os.path.join(OUT_DIR, 'gpt_memo'))
+p.add_argument('--dir', default='')
 p.add_argument('--k', type=int, default=20, help='candidates per query that get a note and are rescored')
 p.add_argument('--n_contested', type=int, default=90, help='val queries whose gold is at rank 6..k of the current ranking')
 p.add_argument('--n_safe', type=int, default=30, help='val queries whose gold is at rank 1..5 (can only lose: measures harm)')
-p.add_argument('--arms', default='40,40,80,120', help='request sizes, used in turn over blocks of similar products')
-p.add_argument('--resend_size', type=int, default=40)
+p.add_argument('--arms', default='', help='request sizes, used in turn over blocks of similar products (default by style)')
+p.add_argument('--resend_size', type=int, default=0)
 p.add_argument('--max_calls', type=int, default=90, help='hard cap on requests sent by this pilot, resends included')
 p.add_argument('--prev_calls', type=int, default=795, help='calls logged before this pilot (785 + 10 of pilot 1)')
 p.add_argument('--model', default='gpt-4o-mini')
@@ -43,6 +47,9 @@ p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
 p.add_argument('--partial', type=float, default=0.35, help='eval: share of products that keep their note in the partial condition')
 p.add_argument('--skip_gpu', type=int, default=0, help='eval: 1 = BM25 only')
 args = p.parse_args()
+args.dir = args.dir or os.path.join(OUT_DIR, 'gpt_memo' if args.style == 'full' else 'gpt_memo_compact')
+args.arms = args.arms or ('40,40,40,80,40,120' if args.style == 'full' else '120,160,200')
+args.resend_size = args.resend_size or (40 if args.style == 'full' else 80)
 os.makedirs(args.dir, exist_ok=True)
 F_PLAN = os.path.join(args.dir, 'plan.json')
 F_IN, F_OUT, F_ATT = (os.path.join(args.dir, f'llm_memo_{k}.jsonl') for k in ('inputs', 'outputs', 'attempts'))
@@ -82,6 +89,38 @@ X03 | chalice, wine cups, copas; OTC = Oriental Trading Company; 12 small plasti
 END 3"""
 
 
+SYSTEM_COMPACT = """You write very short search keywords for products of an online marketplace (home, kitchen, furniture, decor).
+
+You receive PRODUCT METADATA only: id, title, store, features, description. No customer reviews are provided, and you must not claim to have seen any.
+
+Purpose: customers later describe a product in their own words, which often differ from the words of the listing. Your keywords add the missing words and facts, so that a customer's description can be matched to the right listing among very similar listings. Similar products are next to each other in the request.
+
+For EVERY product write exactly ONE line in this form:
+<id> | <keywords>
+
+At most 12 words, separated by semicolons, no sentences. In this order, skipping what you cannot say with certainty:
+1. other everyday names, abbreviations or Spanish words for this item that are NOT in the title; what a brand abbreviation stands for;
+2. one or two facts worked out from the text: a count, the size class, the power source, a place or occasion of use;
+3. the one attribute that separates it from the similar products next to it.
+
+Rules
+- Only what follows from the metadata or from general knowledge of the brand or product type. Never invent measurements, materials or features.
+- No quality words, no opinions, no repetition of the title.
+- One line per product, in the input order, every id copied exactly. Never skip or merge products. No blank lines and no other text.
+- After the last product write one final line: END <number of product lines you wrote>
+
+Example
+input:
+id: X01 | title: Light Up Letters MARRY ME Sign, Warm White LED Marquee | store: GlowParty | features: Each letter 9 inches tall. Each letter uses 2 AA batteries (not included). Plastic.
+id: X02 | title: LED Neon Sign Will You Marry Me, USB Powered, Pink | store: GlowParty | features: One piece acrylic back board 16 x 10 in. USB cable with switch. Hanging chain.
+id: X03 | title: Medieval Goblets, Set of 12, Plastic Jewel Chalice | store: OTC | features: 6 oz. Assorted colors. Hand wash.
+output:
+X01 | marquee letters; 7 letters, 14 AA batteries; proposal; separate letters
+X02 | neon wall light; USB plug, hangs; proposal; one pink board
+X03 | chalice, copas; Oriental Trading; ren fest, costume party; 12 plastic cups
+END 3"""
+
+
 def product_line(c):
     parts = [f"id: {c['item_id']}", 'title: ' + clean(c.get('title') or '')[:300]]
     for key, n in (('store', 60), ('features', 400), ('description', 200)):
@@ -95,6 +134,9 @@ def read_jsonl(path):
     return [json.loads(l) for l in open(path)] if os.path.exists(path) else []
 
 
+if args.style == 'compact':
+    SYSTEM = SYSTEM_COMPACT
+TOK_PER_ITEM = 70 if args.style == 'full' else 35
 cat, train, _ = load_all()
 N = len(cat)
 item_index = {c['item_id']: i for i, c in enumerate(cat)}
@@ -102,6 +144,7 @@ item_index = {c['item_id']: i for i, c in enumerate(cat)}
 # ---------------------------------------------------------------- plan
 if args.mode == 'plan' or not os.path.exists(F_PLAN):
     assert args.mode == 'plan', f'{F_PLAN} is missing: run --mode plan first'
+    assert not os.path.exists(F_ATT), f'{F_ATT} exists: requests of this plan were already sent, a new plan would not match them'
     D = np.load(args.dump)
     order = np.argsort(-D['score'], 1)
     top = np.take_along_axis(D['cands'], order, 1)[:, :args.k]
@@ -123,11 +166,9 @@ if args.mode == 'plan' or not os.path.exists(F_PLAN):
             cur = int(np.argmax(np.where(left, S[cur], -2)))
     chain = items[chain]
     sizes = [int(s) for s in args.arms.split(',')]
-    block = int(np.lcm.reduce(sizes))
-    batches = []
-    for b, st in enumerate(range(0, len(chain), block)):
-        sz = sizes[b % len(sizes)]; seg = chain[st:st + block]
-        batches += [{'arm': sz, 'items': seg[j:j + sz].tolist()} for j in range(0, len(seg), sz)]
+    batches, st, b = [], 0, 0
+    while st < len(chain):          # walk the similarity chain, taking the request sizes in turn
+        sz = sizes[b % len(sizes)]; batches.append({'arm': sz, 'items': chain[st:st + sz].tolist()}); st += sz; b += 1
     json.dump({'k': args.k, 'rows': rows.tolist(), 'qidx': qidx[rows].tolist(), 'gold': gold[rows].tolist(), 'rank': rank[rows].tolist(),
                'top': top[rows].tolist(), 'prior': np.take_along_axis(D['score'], order, 1)[rows, :args.k].tolist(),
                'batches': batches, 'share_contested': float(len(contested) / len(rank)), 'share_safe': float(len(safe) / len(rank))},
@@ -139,6 +180,22 @@ if args.mode == 'plan' or not os.path.exists(F_PLAN):
     print('wrote', F_PLAN)
     if args.mode == 'plan':
         print('MEMO PLAN DONE'); sys.exit(0)
+if args.mode == 'coverage':
+    # how much of the TEST candidate lists a final run could cover with notes, for a given number of products per call
+    D = np.load(args.test_dump); o_ = np.argsort(-D['score'], 1); T = np.take_along_axis(D['cands'], o_, 1)
+    sc_ = np.take_along_axis(D['score'], o_, 1)
+    calls_left = 1000 - 785
+    for K_, lo in ((20, 0), (30, 0), (20, 4)):
+        slots = T[:, lo:K_]; ids_, cnt = np.unique(slots, return_counts=True)
+        cs = np.sort(cnt)[::-1].cumsum() / cnt.sum()
+        print(f'MEMO_COVER test ranks {lo + 1}-{K_}: {len(ids_)} distinct products in {slots.size} slots | slots covered when the most frequent M products get a note: ' +
+              ' '.join(f'{per}/call (M={calls_left * per}): {cs[min(len(cs), calls_left * per) - 1]:.3f}' for per in (40, 80, 120, 160, 200)))
+    # contested slots: candidates within 1 score unit of the 10th place, ranks 4-20
+    near = (np.abs(sc_[:, :20] - sc_[:, 9:10]) < 1.0) & (np.arange(20)[None, :] >= 3)
+    ids_, cnt = np.unique(T[:, :20][near], return_counts=True); cs = np.sort(cnt)[::-1].cumsum() / cnt.sum()
+    print(f'MEMO_COVER contested slots (ranks 4-20 within 1.0 of the 10th score): {int(near.sum())} slots ({near.sum() / len(T):.1f} per query), {len(ids_)} distinct products | covered: ' +
+          ' '.join(f'{per}/call: {cs[min(len(cs), calls_left * per) - 1]:.3f}' for per in (40, 80, 120, 160, 200)))
+    print('MEMO COVERAGE DONE'); sys.exit(0)
 P = json.load(open(F_PLAN))
 pool = sorted({i for b in P['batches'] for i in b['items']})
 ID = lambda i: cat[i]['item_id']
@@ -194,7 +251,7 @@ if args.mode in ('dry', 'call'):
                 print('MEMO stop: --max_calls reached'); break
             call_no = args.prev_calls + len(read_jsonl(F_ATT)) + 1 if args.mode == 'call' else args.prev_calls + len(att) + b_i + 1
             user = f'{len(b["items"])} products:\n' + '\n'.join(product_line(cat[i]) for i in b['items'])
-            body = {'model': args.model, 'temperature': 0, 'seed': 42, 'max_tokens': 70 * len(b['items']) + 300,
+            body = {'model': args.model, 'temperature': 0, 'seed': 42, 'max_tokens': TOK_PER_ITEM * len(b['items']) + 300,
                     'messages': [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': user}]}
             if args.mode == 'dry':
                 if b_i < 3 or b_i == len(todo) - 1:
@@ -296,7 +353,7 @@ def combo(sig, deltas):
     h0 = grank(prior) <= 10
     fold = np.random.default_rng(0).permutation(nq) % 2
     for nm, D_ in deltas.items():
-        res = {w: grank(prior + w * D_) <= 10 for w in (0.25, 0.5, 1.0, 1.5, 2.0, 3.0)}
+        res = {w: grank(prior + w * D_) <= 10 for w in (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0)}   # 0 = leave the ranking as it is
         cv = np.zeros(nq, bool)
         for f in (0, 1):
             bw = max(res, key=lambda w: res[w][fold != f].mean()); cv[fold == f] = res[bw][fold == f]
