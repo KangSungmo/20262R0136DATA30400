@@ -53,6 +53,18 @@ p.add_argument('--score_dump', default='', help='SCORE MODE: era_rerank.py --dum
                'lw_<tag>/weights.pt, scores the top --score_k candidates of every query, writes --score_out, no training')
 p.add_argument('--score_out', default='')
 p.add_argument('--score_k', type=int, default=20)
+p.add_argument('--cross_layers', type=int, default=0, help='CROSS-CANDIDATE HEAD: number of extra Transformer layers with full '
+               'self-attention over the K pooled candidate vectors + one review-summary vector (no positions: candidate order does '
+               'not matter). 0 = off (the original model). Its output layer starts at zero, so at step 0 the scores equal the init model')
+p.add_argument('--loss_prior_w', type=float, default=0.0, help='RESIDUAL LOSS: 0 = off (listwise alone picks the gold). >0: the '
+               'softmax is taken over listwise + w * z(CE score of the candidate in the training list), so lists the CE already gets '
+               'right give little gradient and the model learns what the CE misses. A gold outside the CE top-50 gets the 50th score')
+p.add_argument('--loss_r10_w', type=float, default=0.0, help='R@10 TERM: 0 = off. >0 adds w * -log sigmoid((gold - 10th best negative) / '
+               '--loss_r10_tau) on the same scores, strongest when the gold sits near rank 10')
+p.add_argument('--loss_r10_tau', type=float, default=1.0)
+p.add_argument('--cross_heads', type=int, default=8)
+p.add_argument('--cross_ff', type=int, default=2048)
+p.add_argument('--cross_dropout', type=float, default=0.1)
 args = p.parse_args()
 
 set_seed(42)
@@ -83,6 +95,7 @@ t_q, t_c, t_s = t_q[keep], t_c[keep], t_s[keep]
 t_gold = np.array([item_index[train[q]['item_id']] for q in t_q])
 order_ce = np.argsort(-t_s, 1)
 t_c = np.take_along_axis(t_c, order_ce, 1)                         # candidates in CE order
+t_s = np.take_along_axis(t_s, order_ce, 1).astype(np.float32)
 KS = [int(x) for x in args.k_mix.split(',')] if args.k_mix else [args.k]
 pool_for = lambda K: max(args.pool, (3 * K) // 2)                    # K=20 -> 30 (as in the first run), K=30 -> 45
 PMAX = max(pool_for(K) for K in KS)
@@ -177,33 +190,60 @@ def build(batch):
 
 # ---------------- model ----------------
 class Listwise(nn.Module):
-    def __init__(self, backbone):
+    def __init__(self, backbone, cross_layers=0):
         super().__init__()
         self.encoder = backbone
-        self.ranking_head = nn.Linear(backbone.config.hidden_size, 1)
+        d = backbone.config.hidden_size
+        self.ranking_head = nn.Linear(d, 1)
+        self.cross_layers = cross_layers
+        if cross_layers:
+            # every candidate vector attends to every other candidate and to the review summary (full attention, no positions)
+            layer = nn.TransformerEncoderLayer(d, args.cross_heads, args.cross_ff, args.cross_dropout, activation='gelu',
+                                               batch_first=True, norm_first=True)
+            self.cross = nn.TransformerEncoder(layer, cross_layers, enable_nested_tensor=False)
+            self.cross_review_type = nn.Parameter(torch.zeros(d))                 # marks the review-summary token
+            self.cross_norm = nn.LayerNorm(d)
+            self.cross_out = nn.Linear(d, 1)
+            nn.init.zeros_(self.cross_out.weight); nn.init.zeros_(self.cross_out.bias)   # step 0 = the init model
 
     def forward(self, ids, mask, seg, k):
         h = self.encoder(input_ids=ids, attention_mask=mask, return_dict=True).last_hidden_state
         w = F.one_hot(seg, k + 1)[:, :, 1:].to(h.dtype)                      # (B, T, k) span membership
         pooled = torch.einsum('btk,btd->bkd', w.float(), h.float()) / w.float().sum(1).clamp_min(1).unsqueeze(-1)
-        return self.ranking_head(pooled).squeeze(-1)                          # (B, k)
+        s = self.ranking_head(pooled).squeeze(-1)                              # (B, k)
+        if not self.cross_layers:
+            return s
+        # review summary = mean of the tokens before the first candidate ([CLS], reviews, their [SEP]s)
+        rv = ((seg == 0) & (torch.cumsum((seg > 0).long(), 1) == 0) & (mask > 0)).float()
+        rvec = torch.einsum('bt,btd->bd', rv, h.float()) / rv.sum(1, keepdim=True).clamp_min(1)
+        x = torch.cat([(rvec + self.cross_review_type)[:, None], pooled], 1)   # (B, 1 + k, d)
+        x = self.cross(x)[:, 1:]
+        return s + self.cross_out(self.cross_norm(x)).squeeze(-1)
 
 
 cfg = AutoConfig.from_pretrained(args.backbone)
 if hasattr(cfg, 'reference_compile'):
     cfg.reference_compile = False
+if (SCORE or args.eval_only) and os.path.exists(os.path.join(OUT, 'weights.pt')):
+    _a = torch.load(os.path.join(OUT, 'weights.pt'), map_location='cpu', weights_only=False).get('args') or {}
+    for _k in ('cross_layers', 'cross_heads', 'cross_ff'):
+        if _k in _a and getattr(args, _k) != _a[_k]:
+            say(f'LW {_k} = {_a[_k]} from lw_{args.tag}/weights.pt'); setattr(args, _k, _a[_k])
 if args.init == 'mlm':
     enc = AutoModel.from_pretrained(args.backbone, config=cfg, attn_implementation='sdpa')
-    model = Listwise(enc)
+    model = Listwise(enc, args.cross_layers)
     say('LW init: pretrained backbone (MLM weights), fresh head')
 else:
     assert os.path.exists(args.init), f'--init {args.init} not found (pass --init mlm to start from the backbone)'
-    model = Listwise(AutoModel.from_config(cfg, attn_implementation='sdpa'))
+    model = Listwise(AutoModel.from_config(cfg, attn_implementation='sdpa'), args.cross_layers)
     state = torch.load(args.init, map_location='cpu', weights_only=False)
     is_lw = isinstance(state.get('args'), dict) and 'rev_len' in state['args']      # weights.pt written by this script
     state = state.get('model_state_dict', state)
-    model.load_state_dict({k_: v for k_, v in state.items() if not k_.startswith('aspect_heads')}, strict=True)
-    say('LW init:', 'listwise checkpoint (continuation run)' if is_lw else 'pointwise CE checkpoint', args.init)
+    miss, unexp = model.load_state_dict({k_: v for k_, v in state.items() if not k_.startswith('aspect_heads')}, strict=False)
+    # only the NEW cross-candidate head may be missing from the init checkpoint; anything else is an error
+    assert not unexp and all(m.startswith('cross') for m in miss), f'init mismatch: missing {miss[:5]} unexpected {unexp[:5]}'
+    say('LW init:', 'listwise checkpoint (continuation run)' if is_lw else 'pointwise CE checkpoint', args.init,
+        f'| new cross-candidate head ({args.cross_layers} layers, {sum(p_.numel() for n_, p_ in model.named_parameters() if n_.startswith("cross")) / 1e6:.1f}M parameters, starts at zero)' if miss else '')
 if dev == 'cuda' and not args.no_grad_ckpt and hasattr(model.encoder, 'gradient_checkpointing_enable'):
     model.encoder.gradient_checkpointing_enable()
 model.to(dev)
@@ -350,8 +390,9 @@ if args.eval_only:
     sys.exit(0)
 
 # ---------------- training ----------------
-head = [p_ for n_, p_ in model.named_parameters() if n_.startswith('ranking_head')]
-body = [p_ for n_, p_ in model.named_parameters() if not n_.startswith('ranking_head')]
+HEADS = ('ranking_head', 'cross')                                            # new or small parts: --head_lr
+head = [p_ for n_, p_ in model.named_parameters() if n_.startswith(HEADS)]
+body = [p_ for n_, p_ in model.named_parameters() if not n_.startswith(HEADS)]
 opt = torch.optim.AdamW([{'params': body, 'lr': args.lr}, {'params': head, 'lr': args.head_lr}], weight_decay=0.01)
 per_step = args.micro * args.accum
 total = max(1, int(len(t_q) * args.epochs) // per_step)
@@ -361,10 +402,12 @@ rng = np.random.default_rng(args.seed)
 n_ep = int(math.ceil(args.epochs))
 qorder = np.concatenate([rng.permutation(len(t_q)) for _ in range(n_ep)])[:total * per_step]
 step0 = 0
+LOSS_TAG = f'prior{args.loss_prior_w}_r10{args.loss_r10_w}_{args.loss_r10_tau}'
 last = os.path.join(OUT, 'last.pt')
 if os.path.exists(last):
     ck = torch.load(last, map_location='cpu', weights_only=False)
-    if ck.get('total') == total and ck.get('k') == args.k and ck.get('k_mix', '') == args.k_mix and ck.get('seed', 42) == args.seed:
+    if ck.get('total') == total and ck.get('k') == args.k and ck.get('k_mix', '') == args.k_mix and ck.get('seed', 42) == args.seed \
+            and ck.get('cross_layers', 0) == args.cross_layers and ck.get('loss', '') == LOSS_TAG:
         model.load_state_dict(ck['model_state_dict']); opt.load_state_dict(ck['opt']); sched.load_state_dict(ck['sched'])
         step0 = ck['step']
         say(f'LW resume from {last} at step {step0}/{total}')
@@ -372,7 +415,9 @@ if os.path.exists(last):
         say(f'LW {last} belongs to another configuration: starting from step 0')
 say(f'LW train: {total} AdamW steps x {per_step} queries, list sizes {KS} used in turn (negatives from the CE top-{[pool_for(K) for K in KS]}), '
     f'queries per forward {[max(1, min(args.micro, args.max_cells // K)) for K in KS]}, seed {args.seed}, lr {args.lr}/{args.head_lr}, '
-    f'review/candidate budget {args.rev_len}/{args.cand_len} tokens, device {dev}')
+    f'review/candidate budget {args.rev_len}/{args.cand_len} tokens, device {dev} | cross-candidate head layers {args.cross_layers} | '
+    f'loss: softmax CE' + (f' over listwise + {args.loss_prior_w} * z(CE score)' if args.loss_prior_w else ' over listwise alone') +
+    (f' + {args.loss_r10_w} * R@10 term (tau {args.loss_r10_tau})' if args.loss_r10_w else ''))
 if step0 > 0 and os.path.exists(TRACK_F):
     TRACK = [e for e in json.load(open(TRACK_F)) if e['step'] <= step0]
 if step0 == 0:
@@ -389,16 +434,27 @@ for step in range(step0, total):
         rows = step_rows[a:a + chunk]
         # sampling depends only on the step: resumable (with the defaults this is the sampling of the first run)
         r_ = np.random.default_rng(100003 * step + a // chunk + 7919 * (args.seed - 42))
-        batch, tgt = [], []
+        batch, tgt, pri = [], [], []
         for i in rows:
             negs = r_.choice(neg_pool[i][:pool_for(K)], K - 1, replace=False)
             cands = np.concatenate([[t_gold[i]], negs]); perm = r_.permutation(K)
             batch.append((t_q[i], cands[perm])); tgt.append(int(np.where(perm == 0)[0][0]))
+            if args.loss_prior_w:
+                sc = dict(zip(t_c[i].tolist(), t_s[i].tolist()))
+                pr = np.array([sc.get(int(c), float(t_s[i].min())) for c in cands[perm]], np.float32)
+                pri.append((pr - pr.mean()) / (pr.std() + 1e-6))
         I, M, S = build(batch); ntok += int(M.sum())
         with torch.autocast(**amp):
             lg = model(I, M, S, K).float()
         y = torch.tensor(tgt, device=dev)
+        if args.loss_prior_w:
+            lg = lg + args.loss_prior_w * torch.tensor(np.stack(pri), device=dev)
         loss = F.cross_entropy(lg, y)
+        if args.loss_r10_w and K > 10:
+            g = lg.gather(1, y[:, None])[:, 0]
+            neg = lg.masked_fill(F.one_hot(y, K).bool(), float('-inf'))
+            tenth = neg.topk(10, 1).values[:, -1]
+            loss = loss - args.loss_r10_w * F.logsigmoid((g - tenth) / args.loss_r10_tau).mean()
         (loss * len(rows) / len(step_rows)).backward()
         run_loss += loss.item() * len(rows); run_acc += (lg.argmax(1) == y).float().sum().item(); run_n += len(rows)
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -411,7 +467,8 @@ for step in range(step0, total):
         run_loss = run_acc = 0.0; run_n = 0
     if done % args.save_every == 0 and done < total:
         torch.save({'model_state_dict': model.state_dict(), 'opt': opt.state_dict(), 'sched': sched.state_dict(),
-                    'step': done, 'total': total, 'k': args.k, 'k_mix': args.k_mix, 'seed': args.seed}, last + '.tmp')
+                    'step': done, 'total': total, 'k': args.k, 'k_mix': args.k_mix, 'seed': args.seed,
+                    'cross_layers': args.cross_layers, 'loss': LOSS_TAG}, last + '.tmp')
         os.replace(last + '.tmp', last)
     if done % args.eval_every == 0 and done < total:
         evaluate(min(args.eval_k[0], v_c.shape[1]), f'step {done}', done)
