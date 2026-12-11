@@ -94,12 +94,17 @@ num = np.log1p(np.c_[ln('title'), ln('features'), ln('description')]); num = (nu
 X = hstack([Xw, Xc, csr_matrix(num)]).tocsr()
 y = np.median(TS_tr, 1)
 fi = np.where(fit)[0]
+# The ridge is solved iteratively (sparse conjugate gradient). With scikit-learn's default tolerance (1e-4) the stopping
+# point depends on rounding (thread count, numpy/BLAS build), and the tree stack + per-item scale bins of --era_cal turn
+# that into a different top-1 for ~2% of the queries (same Kaggle score, but not the same file). A tight tolerance makes
+# the estimate the same on every run. ERA_RIDGE_LEGACY=1 gives the old solver settings.
+RIDGE_KW = {} if os.environ.get('ERA_RIDGE_LEGACY') == '1' else dict(solver='sparse_cg', tol=1e-9, max_iter=5000)
 def fit_predict(F, alpha):
     """5-fold out-of-fold predictions for the fit products + a full model's predictions for every item"""
     o_ = np.zeros(len(fi))
     for a, b in KFold(5, shuffle=True, random_state=42).split(fi):
-        o_[b] = Ridge(alpha=alpha).fit(F[q_item[fi[a]]], y[fi[a]]).predict(F[q_item[fi[b]]])
-    return o_, Ridge(alpha=alpha).fit(F[q_item[fi]], y[fi]).predict(F)
+        o_[b] = Ridge(alpha=alpha, **RIDGE_KW).fit(F[q_item[fi[a]]], y[fi[a]]).predict(F[q_item[fi[b]]])
+    return o_, Ridge(alpha=alpha, **RIDGE_KW).fit(F[q_item[fi]], y[fi]).predict(F)
 
 
 def report(nm, p_):
