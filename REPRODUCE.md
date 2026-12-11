@@ -132,7 +132,7 @@ TAG=ce_r2 CE_ARGS="--neg_cap 2 --aspect_w 0" bash run_ce_retrain.sh   # ~4 h, wr
 
 * One use only: product aspect extraction from **catalog metadata** (title, store, features, description;
   truncated to 200/100/700/900 characters). No review text is ever sent.
-* Model `gpt-4o-mini`, temperature 0, JSON output, 64 products per request (782 full batches + a few partial batches from resumed runs = 785 requests).
+* Model `gpt-4o-mini`, temperature 0, JSON output, at most 64 products per request.
 * System prompt: `SYSTEM_PROMPT` in `DATA304_ColBERT_MultiAspect.ipynb` (aspect extraction cell).
 * Logs (gzipped): `data304_outputs/llm/llm_attempts.jsonl.gz` (one line per API call, written before the call),
   `llm_inputs.jsonl.gz` (request messages), `llm_outputs.jsonl.gz` (raw responses + token usage); result:
