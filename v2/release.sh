@@ -24,7 +24,7 @@ CMD=${1:-fetch}
 #   be_rr01_model.tar      -> dense_val_rr01_model/   (bi-encoder "BE": weights + tokenizer, save_pretrained format)
 #   be_rr01_doc_emb.npz    -> dense_val_rr01.npz      (doc_emb of the 50k catalog under that BE; optional, saves ~5 min)
 #   ce_epoch02.pt          -> cross_epoch02_weights.pt (cross-encoder "CE", inference weights: encoder + ranking head)
-#   ce_r2.pt               -> ce_r2/weights.pt        (retrained CE, only if it is shipped)
+#   ce_r2.pt               -> ce_r2/weights.pt        (retrained CE ablation, only with SHIP_CE_R2=1 at pack time)
 #   fuse params / era     -> committed in git: v2/params/*.json (copied to v2_outputs/ by fetch)
 
 copy_params() {
@@ -44,12 +44,13 @@ import sys, numpy as np
 np.savez(sys.argv[2], doc_emb=np.load(sys.argv[1])['doc_emb'])   # doc side only: no train/test query embeddings
 PY
   cp "$O/cross_epoch02_weights.pt" "$P/ce_epoch02.pt"
-  [ -f "$O/ce_r2/weights.pt" ] && cp "$O/ce_r2/weights.pt" "$P/ce_r2.pt"
+  # retrained CEs (ce_r1/ce_r2) lost to epoch_02 on val; ship them only as ablation artifacts when asked
+  if [ "${SHIP_CE_R2:-0}" = 1 ] && [ -f "$O/ce_r2/weights.pt" ]; then cp "$O/ce_r2/weights.pt" "$P/ce_r2.pt"; fi
   # small files: fusion params and run manifests (configs, seeds, library versions) -> also go to git (v2/params/)
   mkdir -p "$P/params" "$P/manifests"
   for f in fuse_params_rr01_stage1.json fuse_params_final.json fuse_params_final_rr01.json; do [ -f "$O/$f" ] && cp "$O/$f" "$P/params/"; done
   cp "$O"/*_manifest.json "$P/manifests/" 2>/dev/null || true
-  [ -f "$O/ce_r2/negs.npz" ] && cp "$O/ce_r2/negs.npz" "$P/ce_r2_negs.npz"
+  if [ "${SHIP_CE_R2:-0}" = 1 ] && [ -f "$O/ce_r2/negs.npz" ]; then cp "$O/ce_r2/negs.npz" "$P/ce_r2_negs.npz"; fi
   (cd "$P" && sha256sum *.tar *.npz *.pt > SHA256SUMS)
   tar -C "$P" -czf "$P/small_files.tgz" params manifests SHA256SUMS
   ls -l "$P"; cat "$P/SHA256SUMS"
@@ -61,7 +62,7 @@ upload)
     [ -f "$f" ] || continue
     echo "uploading $(basename "$f") ($(du -h "$f" | cut -f1))"
     curl -sSf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
-      --data-binary @"$f" "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename "$f")" \
+      -T "$f" "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename "$f")" \
       -o /dev/null && echo "  ok"
   done
   echo "UPLOAD DONE"

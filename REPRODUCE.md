@@ -1,7 +1,7 @@
 # Reproducing the submission
 
-> **Draft status.** Items marked **[PENDING]** depend on decisions still open (which CE checkpoint ships,
-> date-aware candidate cut, weight upload). Remove this note when they are filled in.
+> **Draft status.** Items marked **[PENDING]** depend on things still open (weight upload, final fusion
+> parameters, GPT log upload). Remove this note when they are filled in.
 
 Task: for each query (5 reviews of one product) rank the 50,000 catalog products; metric Recall@10.
 All code for the final system is in `v2/`. The notebooks in the repository root are the earlier ColBERT
@@ -17,7 +17,7 @@ experiments; one of them trained the cross-encoder checkpoint the final system s
 | GPT-4o mini prompts, raw requests/responses, call log **[PENDING upload]** | `data304_outputs/llm/` (git) | |
 | Fusion parameters tuned on val **[PENDING: final file]** | `v2/params/*.json` (git) | KB |
 | Bi-encoder "BE" weights (ModernBERT-base, fine-tuned) | GitHub Release `v1.0`: `be_rr01_model.tar` | ~0.6 GB |
-| Cross-encoder "CE" weights (ModernBERT-base, fine-tuned) **[PENDING: epoch02 or ce_r2]** | GitHub Release `v1.0`: `ce_epoch02.pt` / `ce_r2.pt` | ~0.6 GB each |
+| Cross-encoder "CE" weights (ModernBERT-base, fine-tuned, `epoch_02`) | GitHub Release `v1.0`: `ce_epoch02.pt` | ~0.6 GB |
 | Run manifests (args, seed, library versions per stage) | GitHub Release `v1.0` + `v2_outputs/*_manifest.json` | KB |
 
 Only public pretrained weights are used: `answerdotai/ModernBERT-base` (MLM pretraining only; see its model
@@ -52,7 +52,7 @@ bash v2/release.sh fetch          # downloads the trained weights into v2_output
 python v2/env_check.py --queries /abs/path/new_queries.json
 
 QUERIES=/abs/path/new_queries.json NAME=new CROSS_CKPT=$PWD/v2_outputs/cross_epoch02_weights.pt \
-  bash v2/predict.sh             # [PENDING: CE checkpoint path]
+  bash v2/predict.sh
 # -> v2_outputs/pred_new/submission.csv   (header query_id,item_id_1..item_id_10)
 ```
 
@@ -89,7 +89,7 @@ Run from `v2/` (or through `job.sh`). Every training script saves weights + toke
 | T1 | `python bm25_retrieve.py` | `bm25_topk.npz` (train + test top-400) | CPU 10 min |
 | T2 | `python dense_train.py --mode val --rr_weight 0.1 --tag val_rr01` | `dense_val_rr01_model/` (BE), `dense_val_rr01.npz` | ~2 h |
 | T3 | `python fuse.py --mode val --dense ../v2_outputs/dense_val_rr01.npz --params ../v2_outputs/fuse_params_rr01_stage1.json --save_cands 50 --cands_tag _rr01` | stage-1 params, val top-50 | CPU |
-| T4 | CE: section 4 | `cross_epoch02_weights.pt` (and `ce_r2/weights.pt`) | see section 4 |
+| T4 | CE: section 4 | `cross_epoch02_weights.pt` | see section 4 |
 | T5 | `bash run_rr01.sh` steps 2-3 (CE on val top-50, final fusion search on val) | `val_cross_rr01.npz`, `fuse_params_final_rr01.json` | ~20 min |
 
 T2 trains the BE on the 18k split-train queries only (the 2k val queries stay unseen and are used to tune
@@ -113,9 +113,11 @@ on 350 val queries). Its hard negatives come from the ColBERT retriever trained 
 `cross_epoch02_weights.pt` = `{'model_state_dict': ...}` of that checkpoint without the optimizer and without the
 aspect heads (inference needs only the encoder and the ranking head).
 
-**4b. Retrained CE (`ce_r2`) [PENDING: ships only if it wins on val].** Continues `epoch_02` for 1 epoch on
-its own mistakes: CE ranks 3-15 among the BM25+BE top-50 of each split-train query, each catalog item used as a
-hard negative at most twice, plus 2 random negatives.
+**4b. Retraining ablations (not used in the final system).** Both continue `epoch_02` for 1 epoch on its own
+mistakes (CE ranks 3-15 among the BM25+BE top-50 of each split-train query + 2 random negatives) and both lost on
+val (final fused R@10 0.731 with `epoch_02`): `ce_r1` (no cap) 0.7265, `ce_r2` (each item used as a hard negative
+at most twice) 0.7295. With the cap, 180k hard slots exceed what the pool can fill: 35% came from CE ranks 3-15,
+19% from deeper ranks, 45% random. Commands (ce_r1: same without `--neg_cap 2`):
 
 ```bash
 python dense_train.py --mode val --tag val          # BE without the rr term (its embeddings define the train candidates)
