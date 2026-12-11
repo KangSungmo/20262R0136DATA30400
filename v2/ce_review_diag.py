@@ -378,6 +378,8 @@ for mname in methods:
 
 bases = [('era prior (kde)', ERA)]
 if NEU is not None:
+    bases.insert(1, ('neutral prior top-20', NEU[:, :20]))
+if NEU is not None:
     bases.insert(0, ('neutral prior', NEU))
 if os.path.exists(args.lw) and NEU is not None:
     W = np.load(args.lw)
@@ -391,9 +393,8 @@ if os.path.exists(args.lw) and NEU is not None:
         LW[qi] = [mp.get(int(c), np.nan) for c in C[qi]]
     k20 = ~np.isnan(LW).any(0)
     if k20.sum() >= 10 and not np.isnan(LW[:, k20]).any():
-        kk = int(k20.sum())
-        base_lw = z(NEU[:, :kk]) + 0.5 * z(LW[:, :kk])
-        bases.append((f'neutral + 0.5 lwx (top-{kk})', np.concatenate([base_lw, z(NEU[:, kk:]) - 50], 1)))
+        kk = int(k20.sum())          # evaluated on the top-kk list only (z over those columns; padding would squash the base)
+        bases.append((f'neutral + 0.5 lwx (top-{kk})', z(NEU[:, :kk]) + 0.5 * z(LW[:, :kk])))
     else:
         say('CRD note: listwise file does not cover the same top-20; lwx base skipped')
 else:
@@ -401,10 +402,14 @@ else:
 
 lams = [0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 2.0, 3.0]
 fold = np.random.default_rng(0).permutation(NQ) % 2
+lams = [0.02, 0.05] + lams
+C_all, KN_all = C, KN
 for bname, B in bases:
+    kc = B.shape[1]; C = C_all[:, :kc]; KN = KN_all[:, :kc] if KN_all is not None else None
     Zb = z(B); r0 = r10(Zb)
     say(f'\nCRD BASE {bname}: R@10 {r0.mean():.4f}  train-product share of top-10 {share(Zb):.3f}')
     for fname, F in FEATS.items():
+        F = F[:, :kc]
         Zf = z(np.nan_to_num(F, nan=np.nanmin(F)))
         res = {l: r10(Zb + l * Zf) for l in lams}
         best = max(lams, key=lambda l: res[l].mean())
