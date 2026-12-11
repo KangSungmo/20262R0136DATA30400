@@ -10,14 +10,16 @@ Every file is stored as one asset; its sha256 is written into the asset's label 
 Needs GH_TOKEN in the environment (fine-grained token, this repository only, Contents: Read and write):
   read -s GH_TOKEN && export GH_TOKEN          (type or paste it, nothing is shown; never paste it into a chat)
 The release is created as a DRAFT on the first push. Never publish it: it holds course data derivatives.
-Env: OUT_DIR (default <repo>/v2_outputs), TAG (default pod-io), REPO (default KangSungmo/20262R0136DATA30400).
+Env: OUT_DIR (default <repo>/v2_outputs), POD_IO_TAG (default pod-io; TAG=v1.0|work-backup|pod-io also works), REPO (default KangSungmo/20262R0136DATA30400).
 Last line: POD_IO PUSH OK / POD_IO PULL OK (anything else = failed, nothing half-written is left under its final name).
 """
 import hashlib, json, os, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.abspath(os.environ.get('OUT_DIR', os.path.join(ROOT, 'v2_outputs')))
-TAG = os.environ.get('TAG', 'pod-io')
+# POD_IO_TAG picks the release. TAG is honoured only when it names a release, because the pod scripts also use TAG for
+# the listwise model name (TAG=lwx would otherwise point pod_io at a release called lwx).
+TAG = os.environ.get('POD_IO_TAG') or (os.environ.get('TAG') if os.environ.get('TAG') in ('pod-io', 'v1.0', 'work-backup') else 'pod-io')
 REPO = os.environ.get('REPO', 'KangSungmo/20262R0136DATA30400')
 API = os.environ.get('GH_API', 'https://api.github.com')
 UPL = os.environ.get('GH_UPLOADS', 'https://uploads.github.com')
