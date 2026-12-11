@@ -17,7 +17,7 @@
 # GPU: bi-encoder ~1 min per 2k queries, cross-encoder ~15 min per 1k queries on an L4.
 set -euo pipefail
 cd "$(dirname "$0")"
-ROOT_O=$(cd ../v2_outputs && pwd)
+ROOT_O=${ROOT_O:-$(cd ../v2_outputs && pwd)}   # ROOT_O=/abs/dir overrides where v2_outputs lives
 : "${QUERIES:?set QUERIES=/abs/path/to/queries.json}"
 : "${CROSS_CKPT:?set CROSS_CKPT=/abs/path/to/cross weights}"
 NAME=${NAME:-$(basename "$QUERIES" .json)}
