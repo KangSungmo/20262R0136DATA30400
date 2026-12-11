@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Move work files between acct2 (SageMaker) and a rented GPU pod through ONE private draft GitHub release (tag pod-io).
+
+Only the python standard library + curl: runs in any python 3 on acct2 and on the pod, no torch needed.
+Every file is stored as one asset; its sha256 is written into the asset's label and checked after every download.
+
+  python3 pod_io.py push FILE...      upload files that live under v2_outputs (same name already there -> replaced)
+  python3 pod_io.py pull NAME...      download into v2_outputs; NAME = path relative to v2_outputs (lw_lw1/weights.pt)
+  python3 pod_io.py list              what is in the release (name, size, sha256)
+Needs GH_TOKEN in the environment (fine-grained token, this repository only, Contents: Read and write):
+  read -s GH_TOKEN && export GH_TOKEN          (type or paste it, nothing is shown; never paste it into a chat)
+The release is created as a DRAFT on the first push. Never publish it: it holds course data derivatives.
+Env: OUT_DIR (default <repo>/v2_outputs), TAG (default pod-io), REPO (default KangSungmo/20262R0136DATA30400).
+Last line: POD_IO PUSH OK / POD_IO PULL OK (anything else = failed, nothing half-written is left under its final name).
+"""
+import hashlib, json, os, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.abspath(os.environ.get('OUT_DIR', os.path.join(ROOT, 'v2_outputs')))
+TAG = os.environ.get('TAG', 'pod-io')
+REPO = os.environ.get('REPO', 'KangSungmo/20262R0136DATA30400')
+API = os.environ.get('GH_API', 'https://api.github.com')
+UPL = os.environ.get('GH_UPLOADS', 'https://uploads.github.com')
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def die(msg):
+    say('POD_IO FAILED:', msg)
+    sys.exit(1)
+
+
+def token():
+    t = os.environ.get('GH_TOKEN', '').strip()
+    if not t:
+        die('GH_TOKEN is not set. Run: read -s GH_TOKEN && export GH_TOKEN')
+    return t
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(8 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def hsize(n):
+    for u in ('B', 'K', 'M', 'G'):
+        if n < 1024 or u == 'G':
+            return f'{n:.0f}{u}' if u == 'B' else f'{n:.1f}{u}'
+        n /= 1024
+
+
+def asset_name(rel):          # lw_lw1/weights.pt -> lw_lw1__weights.pt (GitHub asset names have no folders)
+    assert '__' not in rel, f'{rel}: "__" is reserved for folder separators'
+    return rel.replace(os.sep, '__')
+
+
+def rel_of(name):
+    return name.replace('__', '/')
+
+
+def gh(method, url, body=None, headers=None, data=None, ok=(200, 201, 204)):
+    h = {'Authorization': 'Bearer ' + token(), 'Accept': 'application/vnd.github+json',
+         'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'pod-io'}
+    h.update(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode(); h['Content-Type'] = 'application/json'
+    req = urllib.request.Request(url, data=data, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode(errors='replace')[:300]
+        if e.code in ok:
+            return None
+        if e.code in (401, 403):
+            die(f'{method} {url} -> HTTP {e.code}: the token is wrong, expired or lacks "Contents: Read and write" on {REPO}. {msg}')
+        raise RuntimeError(f'{method} {url} -> HTTP {e.code}: {msg}')
+
+
+def release(create):
+    for page in range(1, 6):
+        rs = gh('GET', f'{API}/repos/{REPO}/releases?per_page=100&page={page}') or []
+        for r in rs:
+            if r.get('tag_name') == TAG:
+                if not r.get('draft'):
+                    die(f'release {TAG} is PUBLISHED (public). Turn it back into a draft on GitHub first.')
+                return r
+        if len(rs) < 100:
+            break
+    if not create:
+        die(f'no release with tag {TAG} on {REPO} (push something first)')
+    say(f'creating DRAFT release {TAG} (private: only people with access to the repo settings see drafts)')
+    return gh('POST', f'{API}/repos/{REPO}/releases',
+              {'tag_name': TAG, 'name': f'{TAG}: private work files (DRAFT, never publish)', 'draft': True,
+               'body': 'Work files moved between SageMaker and a rented GPU (v2/pod_io.py). Never publish.'})
+
+
+def assets(rel):
+    out, page = {}, 1
+    while True:
+        a = gh('GET', f'{API}/repos/{REPO}/releases/{rel["id"]}/assets?per_page=100&page={page}') or []
+        for x in a:
+            out[x['name']] = x
+        if len(a) < 100:
+            return out
+        page += 1
+
+
+def label_sha(a):
+    lab = a.get('label') or ''
+    return lab.split('sha256=', 1)[1].strip() if 'sha256=' in lab else ''
+
+
+def push(paths):
+    rel = release(create=True)
+    have = assets(rel)
+    for p in paths:
+        p = os.path.abspath(p)
+        if not os.path.isfile(p):
+            die(f'{p}: no such file')
+        r = os.path.relpath(p, OUT)
+        if r.startswith('..'):
+            die(f'{p} is not under {OUT} (set OUT_DIR if the outputs live elsewhere)')
+        name, size, s = asset_name(r), os.path.getsize(p), sha256(p)
+        if size >= 2 * 2**30:
+            die(f'{r}: {hsize(size)} is above GitHub\'s 2 GB per-file limit')
+        old = have.get(name)
+        if old and old['size'] == size and label_sha(old) == s:
+            say(f'  {r}: already there, same sha256 ({hsize(size)})'); continue
+        if old:
+            gh('DELETE', f'{API}/repos/{REPO}/releases/assets/{old["id"]}')
+        say(f'  {r}: uploading {hsize(size)} sha256 {s[:12]}...')
+        q = urllib.parse.urlencode({'name': name, 'label': f'sha256={s}'})
+        with open(p, 'rb') as f:
+            a = gh('POST', f'{UPL}/repos/{REPO}/releases/{rel["id"]}/assets?{q}', data=f,
+                   headers={'Content-Type': 'application/octet-stream', 'Content-Length': str(size)})
+        if not a or a.get('size') != size:
+            die(f'{r}: upload did not finish (size on GitHub {a and a.get("size")}, local {size})')
+        say(f'  {r}: OK')
+    say('POD_IO PUSH OK')
+
+
+def signed_url(asset_id):
+    """The asset API answers with a redirect to a short-lived signed URL; fetch that URL WITHOUT the token."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    op = urllib.request.build_opener(NoRedirect)
+    req = urllib.request.Request(f'{API}/repos/{REPO}/releases/assets/{asset_id}',
+                                 headers={'Authorization': 'Bearer ' + token(), 'Accept': 'application/octet-stream',
+                                          'User-Agent': 'pod-io'})
+    try:
+        op.open(req, timeout=120)
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            return e.headers['Location']
+        raise RuntimeError(f'asset {asset_id}: HTTP {e.code}')
+    raise RuntimeError(f'asset {asset_id}: no redirect to a download URL')
+
+
+def pull(names):
+    have = assets(release(create=False))
+    for n in names:
+        r = n.strip('/')
+        a = have.get(asset_name(r))
+        if not a:
+            die(f'{r} is not in release {TAG} (python3 pod_io.py list shows what is)')
+        want = label_sha(a)
+        dst = os.path.join(OUT, r)
+        if os.path.isfile(dst) and os.path.getsize(dst) == a['size'] and sha256(dst) == want:
+            say(f'  {r}: already here, sha256 OK'); continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + '.part'
+        say(f'  {r}: downloading {hsize(a["size"])}')
+        for attempt in range(4):
+            url = signed_url(a['id'])
+            rc = subprocess.run(['curl', '-sSfL', '--retry', '4', '-o', tmp, url]).returncode
+            if rc == 0:
+                break
+            say(f'  curl failed (exit {rc}), retry {attempt + 1}/3')
+        else:
+            die(f'{r}: download failed')
+        got = sha256(tmp)
+        if got != want:
+            os.remove(tmp); die(f'{r}: sha256 mismatch (release {want[:12]}, downloaded {got[:12]})')
+        os.replace(tmp, dst)
+        say(f'  {r}: OK sha256 {got[:12]}')
+    say('POD_IO PULL OK')
+
+
+def listing():
+    rel = release(create=False)
+    say(f'release {TAG} (draft={rel.get("draft")}):')
+    for n, a in sorted(assets(rel).items()):
+        say(f'  {rel_of(n):55s} {hsize(a["size"]):>8s}  sha256 {label_sha(a)[:12]}  {a["updated_at"]}')
+
+
+if __name__ == '__main__':
+    cmd, rest = (sys.argv[1] if len(sys.argv) > 1 else ''), sys.argv[2:]
+    if cmd == 'push' and rest:
+        push(rest)
+    elif cmd == 'pull' and rest:
+        pull(rest)
+    elif cmd == 'list':
+        listing()
+    else:
+        say(__doc__); sys.exit(2)
