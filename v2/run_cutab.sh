@@ -20,6 +20,10 @@ LAM_CUT=${LAM_CUT:-0.7}; POOL=${POOL:-100}; TOPN=${TOPN:-50}
 CUT_FEAT=${CUT_FEAT:-median}; CUT_CAL=${CUT_CAL:-1}       # date match used for the cut
 W=${W_REV:-0.2}
 REPRO_MIN=${REPRO_MIN:-0.99}
+# python for the CPU steps (fusion, date model). job.sh puts the torch python first on PATH; the best file was made with
+# the terminal's default python, and another scikit-learn/numpy build gives a slightly different date model, so pass
+# PY_CPU=$(which python) from the terminal to re-create the best file exactly.
+PYC=${PY_CPU:-python}
 : "${CROSS_CKPT:?set CROSS_CKPT=/abs/path/to/cross_epoch02_weights.pt}"
 DENSE_FULL=${DENSE_FULL:-$(ls $O/dense_full.npz 2>/dev/null || find $HOME/SageMaker -name dense_full.npz -size +50M 2>/dev/null | head -1 || true)}
 [ -n "$DENSE_FULL" ] || { echo "CUTAB_FAIL dense_full.npz not found: set DENSE_FULL=/path/to/dense_full.npz"; exit 1; }
@@ -28,6 +32,7 @@ S1=${STAGE1_PARAMS:-$(ls $O/fuse_params_stage1.json $HOME/SageMaker/era_cut_in/v
 BEST=${BEST:-$O/submission_cal_r${W}_median_cal.csv}      # the Kaggle 0.83059 file
 ls -l $O/bm25_topk.npz "$DENSE_FULL" $O/test_cross.npz $O/fuse_params_final.json "$S1" $O/rev_topk.npz "$CROSS_CKPT" $FUSE $ERA cross_rerank.py
 grep -q "'known'" $ERA && grep -q era_cal $ERA || { echo "CUTAB_FAIL $ERA is not the era_rerank.py of branch claude/project-thread-2gdjz7"; exit 1; }
+echo "python for CPU steps: $PYC | $($PYC -c "import sklearn, numpy, scipy; print('sklearn', sklearn.__version__, 'numpy', numpy.__version__, 'scipy', scipy.__version__)")"
 echo "stage-1 params: $(tr -d '\n' < "$S1")"
 echo "free disk: $(df -h "$O" | tail -1)"
 
@@ -35,10 +40,10 @@ final() {  # $1 = A|B, $2 = CE score file, $3 = w_rev (0 = seen-review feature o
   local out=$O/submission_cutab_$1_r$3.csv u=$D/union_$1_r$3.npz
   [ -f "$out" ] && { echo "have $out"; return; }
   local kn=""; [ "$3" != 0 ] && kn="--known 1 --w_rev $3 --w_rev_dense 0.0 --w_time 0 --w_near 0"
-  python $FUSE --mode test --dense "$DENSE_FULL" --cross "$2" --params $O/fuse_params_final.json $kn \
+  $PYC $FUSE --mode test --dense "$DENSE_FULL" --cross "$2" --params $O/fuse_params_final.json $kn \
     --out $D/noera_$1_r$3.csv --save_union $u > $D/fuse_$1_r$3.log 2>&1 || { tail -30 $D/fuse_$1_r$3.log; exit 1; }
   grep -E "known-review|cross coverage|saved union" $D/fuse_$1_r$3.log || true
-  python $ERA --union $u --mode test --known 1 --known_feat median --lam 1.0 --lam_known 1.0 --era_cal 1 \
+  $PYC $ERA --union $u --mode test --known 1 --known_feat median --lam 1.0 --lam_known 1.0 --era_cal 1 \
     --era_out $D/era_$1_r$3 --out $D/tmp_$1_r$3.csv > $D/era_$1_r$3.log 2>&1 || { tail -30 $D/era_$1_r$3.log; exit 1; }
   grep -E "^ERA test|wrote" $D/era_$1_r$3.log || true
   mv $D/tmp_$1_r$3.csv "$out"; rm -f $u
@@ -46,11 +51,11 @@ final() {  # $1 = A|B, $2 = CE score file, $3 = w_rev (0 = seen-review feature o
 
 echo "== 1/6 stage-1 ranking of the test queries (CPU) $(date)"
 if [ ! -f $D/union_stage1.npz ] || [ ! -f $O/test_cands_cutab_plain.npz ]; then
-  python $FUSE --mode test --dense "$DENSE_FULL" --params "$S1" --save_cands $TOPN --cands_tag _cutab_plain \
+  $PYC $FUSE --mode test --dense "$DENSE_FULL" --params "$S1" --save_cands $TOPN --cands_tag _cutab_plain \
     --save_union $D/union_stage1.tmp.npz --out $D/submission_stage1.csv > $D/fuse_stage1.log 2>&1 || { tail -30 $D/fuse_stage1.log; exit 1; }
   mv $D/union_stage1.tmp.npz $D/union_stage1.npz
 fi
-python - $O/test_cands_cutab_plain.npz $O/test_cross.npz $REPRO_MIN <<'PY'
+$PYC - $O/test_cands_cutab_plain.npz $O/test_cross.npz $REPRO_MIN <<'PY'
 import sys, numpy as np
 a, b = np.load(sys.argv[1]), np.load(sys.argv[2])
 assert (a['qidx'] == b['qidx']).all(), 'query order differs'
@@ -72,7 +77,7 @@ final A $O/test_cross.npz 0
 
 echo "== 3/6 date-aware cut: $POOL -> $TOPN, lam_cut $LAM_CUT, date match $CUT_FEAT (era_cal $CUT_CAL) (CPU) $(date)"
 if [ ! -f $D/test_cands_cut.npz ]; then
-  python $ERA --union $D/union_stage1.npz --mode test --known 1 --known_feat $CUT_FEAT --era_cal $CUT_CAL \
+  $PYC $ERA --union $D/union_stage1.npz --mode test --known 1 --known_feat $CUT_FEAT --era_cal $CUT_CAL \
     --cut_out $D/test_cands_cut.tmp.npz --pool $POOL --topk $TOPN --lam_cut $LAM_CUT --cut_era known --era_out $D/era_cut > $D/era_cut.log 2>&1 \
     || { tail -30 $D/era_cut.log; exit 1; }
   mv $D/test_cands_cut.tmp.npz $D/test_cands_cut.npz
@@ -88,7 +93,7 @@ final B $D/test_cross_cut.npz $W
 final B $D/test_cross_cut.npz 0
 
 echo "== 6/6 how much changed (no labels needed) $(date)"
-python - "$O" "$W" <<'PY'
+$PYC - "$O" "$W" <<'PY'
 import csv, sys
 from common import load_all
 cat, train, test = load_all()
