@@ -25,6 +25,14 @@ O=${OUT_DIR:-../v2_outputs}
 echo "pod_run_lw | $(git log --oneline -1) | $(date)"
 nvidia-smi --query-gpu=name,memory.used --format=csv,noheader
 fail() { echo "POD_LW FAILED: $* $(date)"; exit 1; }
+# 80 GB GPU: same 4 queries per AdamW step as lw1 (micro*accum = 4), but in ONE forward and without gradient
+# checkpointing (recomputing activations only saves memory); larger val batches. Same optimisation, less time.
+# The smoke test in run_lw2.sh catches out-of-memory. FAST=0 = the L4 settings.
+MEM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)
+if [ "${FAST:-1}" = 1 ] && [ "${MEM:-0}" -ge 70000 ]; then
+  export LW_ARGS="${LW_ARGS:-} --no_grad_ckpt --micro 4 --accum 1 --max_cells 80 --eval_bs 16"
+fi
+echo "extra listwise args: ${LW_ARGS:-none}"
 for run in ${RUNS:-lw2:20}; do
   TAG=${run%%:*}; KM=${run#*:}
   echo; echo "######## run $TAG (lists of $KM) $(date)"
