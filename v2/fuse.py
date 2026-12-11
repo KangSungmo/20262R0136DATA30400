@@ -50,6 +50,9 @@ p.add_argument('--hits_out', default='', help='val: write per-query top-10 hits 
 p.add_argument('--bn_dump', default='', help='val: write the bottleneck-analysis dump (per-query gold ranks per signal, '
                'top-K lists with every signal, item hub statistics, test top-10) to this npz')
 p.add_argument('--bn_k', type=int, default=100)
+p.add_argument('--bg_n', type=int, default=-1, help='val: use only this many random test rows as inverted-softmax background (-1 = all)')
+p.add_argument('--bg_seed', type=int, default=0)
+p.add_argument('--bg_train', type=int, default=0, help='val: add this many split-train queries as extra background rows (diagnostic only)')
 p.add_argument('--val_alone', type=int, default=0, help='val: inverted softmax over the val queries only (no test rows): '
                'what happens when the pipeline is run on a small stand-alone query file')
 p.add_argument('--bn_fixed', default='', help='val: skip the weight search and use this params json (w, a, t)')
@@ -72,7 +75,12 @@ if args.mode == 'val':
             banned[item_index[q['item_id']]] = True
     gold = np.array([item_index[train[i]['item_id']] for i in val_rows])
     # rows: ('train', i) for val, then ('test', j)
-    src = [('train', i) for i in val_rows] + ([] if args.val_alone else [('test', j) for j in range(len(test))])
+    _bg = [] if args.val_alone else [('test', j) for j in range(len(test))]
+    if args.bg_n >= 0 and not args.val_alone:  # background-size diagnostic: random subset of the test rows
+        _bg = [_bg[j] for j in sorted(np.random.RandomState(args.bg_seed).permutation(len(_bg))[:args.bg_n].tolist())]
+    if args.bg_train:  # stress test: split-train queries as extra background rows (no cross scores for them)
+        _bg += [('train', i) for i, q in enumerate(train) if q['query_id'] in tr_ids][:args.bg_train]
+    src = [('train', i) for i in val_rows] + _bg
     n_eval = len(val_rows)
 else:
     for q in train:
