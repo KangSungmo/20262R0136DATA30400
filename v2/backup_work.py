@@ -125,6 +125,7 @@ def pt_info(path):
 
 
 def plan():
+    say('planning (no output for 1-3 min while big files are hashed; do not press Ctrl+C)')
     os.makedirs(TMP, exist_ok=True); os.makedirs(LOGDIR, exist_ok=True)
     # git repos under ROOT: tracked path -> blob id, and (size -> blob ids) to catch copies outside the repo
     repos, tracked, blob_by_size = [], {}, {}
@@ -428,17 +429,36 @@ def put(rid, have, name, path, start, length):
 
 
 def extract_parts(src, dst):
+    """Keep what a left-out checkpoint has that nothing kept has: non-tensor fields, and model tensors that are
+    missing from (or differ from) weights.pt in the same folder; without such a sibling only tensors <= 100k numbers
+    (heads, biases). Encoder layers are not copied (a last.pt holds the same model as weights.pt)."""
     import torch
     ck = torch.load(src, map_location='cpu', mmap=True, weights_only=False)
-    out = {'source': src, 'note': 'non-tensor fields + model tensors with <= 2M numbers (heads, norms, biases)'}
+    sib = os.path.join(os.path.dirname(src), 'weights.pt')
+    ref = {}
+    if os.path.basename(src) != 'weights.pt' and os.path.exists(sib):
+        r = torch.load(sib, map_location='cpu', mmap=True, weights_only=False)
+        ref = r.get('model_state_dict', r.get('model', {})) if isinstance(r, dict) else {}
+    out = {'source': src, 'compared_with': sib if ref else None}
     if isinstance(ck, dict):
         for k, v in ck.items():
             if k in ('model_state_dict', 'model') and isinstance(v, dict):
-                out['small_tensors'] = {n: t.clone() for n, t in v.items() if hasattr(t, 'numel') and t.numel() <= 2_000_000}
+                keep = {}
+                for n, t in v.items():
+                    if not hasattr(t, 'numel'):
+                        continue
+                    if ref:
+                        if n not in ref or ref[n].shape != t.shape or not torch.equal(ref[n], t):
+                            keep[n] = t.clone()
+                    elif t.numel() <= 100_000:
+                        keep[n] = t.clone()
+                out['tensors'] = keep
                 out['all_shapes'] = {n: tuple(t.shape) for n, t in v.items() if hasattr(t, 'shape')}
             elif k in ('args', 'step', 'epoch', 'fold', 'soup_of', 'soup_w', 'dim'):
                 out[k] = v
     torch.save(out, dst)
+    n = len(out.get('tensors', {}))
+    return n
 
 
 def upload():
@@ -449,6 +469,8 @@ def upload():
     P = json.load(open(PLAN)); E = P['entries']
     age = (time.time() - os.path.getmtime(PLAN)) / 60
     say(f'plan from {P["time"]} ({age:.0f} min ago)')
+    if age > 30 and os.environ.get('OLD_PLAN') != '1':
+        sys.exit('the plan is older than 30 min: run the plan again first (or OLD_PLAN=1 to use it anyway)')
     r, have = release()
     say(f'release {TAG} id {r["id"]} draft={r.get("draft")} | {len(have)} assets already there')
     stamp = time.strftime('%Y%m%d')
@@ -462,7 +484,8 @@ def upload():
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if not os.path.exists(dst):
                 try:
-                    extract_parts(src, dst); say(f'  parts {e["path"]} -> {hsize(os.path.getsize(dst))}')
+                    n = extract_parts(src, dst)
+                    say(f'  parts {e["path"]} -> {hsize(os.path.getsize(dst))} ({n} tensors not in weights.pt / small)')
                 except Exception as ex:  # noqa
                     sys.exit(f'could not extract small parts of {e["path"]}: {ex} -> nothing uploaded; ask before going on')
             parts.append((dst, 'backup_parts/' + e['path'] + '.parts.pt'))
