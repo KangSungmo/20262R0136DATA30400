@@ -15,6 +15,8 @@ p.add_argument('--dump', required=True)
 p.add_argument('--scores', required=True)
 p.add_argument('--prefix', required=True)
 p.add_argument('--base', default='', help='submission csv the w0 file must be identical to (optional check)')
+p.add_argument('--dump_fit', default='', help='also save the "fit" combination as a dump (cands = the top-20, score = combined score, qidx) '
+               'that prior_probe.py can read')
 args = p.parse_args()
 cat, _, test = load_all()
 D = np.load(args.dump); S = np.load(args.scores)
@@ -52,5 +54,8 @@ for tag, sc in (('w0.3', P[:, :K] + 0.3 * z), ('w0.5', P[:, :K] + 0.5 * z), ('fi
     print(f'LW_COMBINE {tag}: top-1 changed {np.mean(t[:, 0] != t0[:, 0]):.3f} | top-10 set changed {np.mean([set(a) != set(b) for a, b in zip(t.tolist(), t0.tolist())]):.3f} '
           f'of the queries | top-1 is a train product {kn[np.arange(len(kn)), a1].mean():.3f} (before {kn[:, 0].mean():.3f}) | '
           f'train products in the top-10 {np.take_along_axis(kn, np.argsort(-sc, 1, kind="stable")[:, :10], 1).mean():.3f} (before {kn[:, :10].mean():.3f}) | wrote {f}')
+if args.dump_fit:
+    np.savez(args.dump_fit, cands=C[:, :K], score=Z[:, :K] + 1.26 * era + 0.5 * z, qidx=D['qidx'])
+    print('LW_COMBINE wrote', args.dump_fit, '(the fit combination as a dump of the top-%d)' % K)
 print('listwise alone: top-1 equals current top-1 in %.3f of the queries' % np.mean(np.argmax(lw, 1) == 0))
 print('LW_COMBINE DONE')
