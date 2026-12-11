@@ -5,7 +5,7 @@
 #   bash v2/release.sh fetch              # anyone: download + sha256-check the weights into v2_outputs/
 #   bash v2/release.sh verify             # check files already in v2_outputs/ against SHA256SUMS
 #   bash v2/release.sh pack               # owner, on the training instance: build the upload folder
-#   GH_TOKEN=... RELEASE_ID=... bash v2/release.sh upload   # owner: upload the packed files to a release
+#   GH_TOKEN=... bash v2/release.sh upload   # owner: upload the packed files to the release tagged $TAG (draft is fine)
 #
 # Env: WEIGHTS_BASE  download base URL (default: this repo's release $TAG). Any static host works, e.g.
 #                    https://huggingface.co/<user>/<repo>/resolve/main
@@ -57,7 +57,13 @@ PY
   echo "PACK DONE -> $P   (upload every *.tar *.npz *.pt + SHA256SUMS; send small_files.tgz so params/manifests go into git)"
   ;;
 upload)
-  : "${GH_TOKEN:?a GitHub token with contents:write on $REPO}"; : "${RELEASE_ID:?numeric id of the release (draft is fine)}"
+  : "${GH_TOKEN:?a GitHub token with contents:write on $REPO}"
+  if [ -z "${RELEASE_ID:-}" ]; then   # find the release (draft included) whose tag is $TAG
+    RELEASE_ID=$(curl -sSf -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO/releases?per_page=100" |
+      python -c "import json,sys; print(next((str(r['id']) for r in json.load(sys.stdin) if r['tag_name'] == '$TAG'), ''))")
+    [ -n "$RELEASE_ID" ] || { echo "no release with tag $TAG: create it on GitHub first (Releases -> Draft a new release)"; exit 1; }
+  fi
+  echo "release $TAG id $RELEASE_ID"
   for f in "$PACK_DIR"/*.tar "$PACK_DIR"/*.npz "$PACK_DIR"/*.pt "$PACK_DIR"/SHA256SUMS; do
     [ -f "$f" ] || continue
     echo "uploading $(basename "$f") ($(du -h "$f" | cut -f1))"
