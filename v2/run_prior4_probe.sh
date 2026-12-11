@@ -15,11 +15,18 @@ BASE=$O/submission_${TAG}_cut${ARM}_fit.csv
 DUMP=$O/era_dump_test_cut$ARM.npz; SC=$O/${TAG}_test_scores_cut$ARM.npz
 FIT=$O/era_dump_test_cut${ARM}_${TAG}fit.npz
 PFX=${PFX:-$O/submission_prior_${TAG}fit}
-ls -l $DUMP $SC $BASE lw_combine.py prior_probe.py match_lib.py
+ls -l $DUMP $SC lw_combine.py prior_probe.py match_lib.py
 mkdir -p $O/prior4_tmp
 python lw_combine.py --dump $DUMP --scores $SC --prefix $O/prior4_tmp/check --dump_fit $FIT | grep -E "wrote $FIT|Error|Traceback" || true
-cmp -s $O/prior4_tmp/check_fit.csv $BASE && echo "PRIOR4_REPRO OK: the saved dump gives $(basename $BASE)" \
-  || { echo "PRIOR4_REPRO DIFF: re-made fit file differs from $BASE"; exit 1; }
+if [ -f $BASE ]; then
+  cmp -s $O/prior4_tmp/check_fit.csv $BASE && echo "PRIOR4_REPRO OK: the saved dump gives $(basename $BASE)" \
+    || { echo "PRIOR4_REPRO DIFF: re-made fit file differs from $BASE"; exit 1; }
+else
+  # no reference file on this machine (e.g. a pod that re-scored the lists itself): keep the re-made fit file under its
+  # own name; uploading it to Kaggle tells whether the re-scored lists still give about 0.8452
+  BASE=$O/submission_${TAG}_cut${ARM}_fit_remade.csv; cp $O/prior4_tmp/check_fit.csv $BASE
+  echo "PRIOR4_REPRO SKIPPED: no reference fit file here; re-made one written to $BASE (upload it to compare with 0.84520)"
+fi
 rm -rf $O/prior4_tmp
 python prior_probe.py --dump $FIT --out_prefix $PFX --base_check $BASE --lams --full_lams ${FULL_LAMS:-0.5 1} \
   --match_T ${MATCH_T:-0.5 1}
