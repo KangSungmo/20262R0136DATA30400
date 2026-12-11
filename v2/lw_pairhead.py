@@ -31,7 +31,9 @@ import torch, torch.nn as nn, torch.nn.functional as F
 from common import load_all, load_split, set_seed, clean, OUT_DIR
 
 p = argparse.ArgumentParser()
-p.add_argument('--stage', required=True, choices=['feats', 'heads'])
+p.add_argument('--stage', required=True, choices=['feats', 'cevecs', 'heads'])
+p.add_argument('--ce_ckpt', default=os.path.join(OUT_DIR, 'cross_epoch02_weights.pt'))
+p.add_argument('--ce_bs', type=int, default=64)
 p.add_argument('--lw_tag', default='lwx')
 p.add_argument('--train_lists', default=os.path.join(OUT_DIR, 'train_cross_top50.npz'))
 p.add_argument('--val_dump', default=os.path.join(OUT_DIR, 'era_dump_val.npz'))
@@ -40,15 +42,21 @@ p.add_argument('--k', type=int, default=20)
 p.add_argument('--perms', type=int, default=2)
 p.add_argument('--bs', type=int, default=16)
 p.add_argument('--limit', type=int, default=0, help='smoke: first N train and N val queries')
-p.add_argument('--feat', default='cross', choices=['cross', 'pooled', 'both'])
+p.add_argument('--feat', default='cross', choices=['cross', 'pooled', 'both', 'ce', 'cross+ce'],
+               help='head input: cross = lwx vector after its cross-candidate head; ce = CE epoch_02 pooled pair vector; cross+ce = both concatenated')
 p.add_argument('--tfidf_max', type=float, default=0.0, help='0 = OFF (default). >0: drop a rival whose product-text TF-IDF cosine to the gold is >= this (a blind check on 60 val pairs found the rule does not separate indistinguishable pairs, AUC .50)')
 p.add_argument('--cap', type=int, default=0, help='0 = 99th percentile of the per-product rival count')
-p.add_argument('--hidden', type=int, default=256)
+p.add_argument('--hidden_grid', default='0,64,256,512,256x2', help='train-query heads: capacities tried; 0 = linear, 256x2 = two hidden layers. The pick uses the inner held-out loss of held-out TRAIN queries; val R@10 is reported for every size')
+p.add_argument('--hidden_grid_xf', default='0,32,64', help='val cross-fit heads (~1k queries per fold): small capacities only; picked on held-out queries inside the training fold, never on the evaluation fold')
+p.add_argument('--ho_frac', type=float, default=0.1, help='inner held-out query share for epoch/capacity choice (train version)')
+p.add_argument('--ho_frac_xf', type=float, default=0.2, help='same for the val cross-fit version (only ~1k queries per fold)')
 p.add_argument('--dropout', type=float, default=0.1)
 p.add_argument('--lr', type=float, default=1e-3)
 p.add_argument('--wd', type=float, default=1e-2)
 p.add_argument('--epochs', type=int, default=10)
-p.add_argument('--batch', type=int, default=1024)
+p.add_argument('--batch', type=int, default=1024, help='pairs per step (V1/V2); V3 uses 256 lists per step')
+p.add_argument('--epochs_xf', type=int, default=40, help='val cross-fit: ~1k training queries per fold, so more epochs and smaller steps; the inner held-out picks the epoch')
+p.add_argument('--batch_xf', type=int, default=128, help='val cross-fit pairs per step (V3XF: 32 lists per step)')
 p.add_argument('--lw_w', type=float, default=0.5, help='weight of z(lwx) in the base, as in the lwx val numbers')
 p.add_argument('--variants', default='V1,V2,V3,V1XF,V2XF,V3XF')
 p.add_argument('--seed', type=int, default=42)
@@ -78,6 +86,7 @@ t_q, t_c, t_s = T['qidx'], T['cands'], T['scores']
 keep = np.array([train[q]['query_id'] in tr_ids for q in t_q])
 t_q, t_c, t_s = t_q[keep], t_c[keep], t_s[keep]
 o = np.argsort(-t_s, 1, kind='stable')
+t_s20 = np.take_along_axis(t_s, o, 1)[:, :K]
 t_c = np.take_along_axis(t_c, o, 1)[:, :K]
 t_gold = np.array([item_index[train[q]['item_id']] for q in t_q])
 V = np.load(args.val_dump)
@@ -89,7 +98,7 @@ v_kn = np.take_along_axis(V['known'], vo, 1)[:, :K].astype(bool)
 assert all(train[q]['query_id'] in va_ids for q in v_q), 'val dump must hold only val queries'
 assert not (set(v_q.tolist()) & set(t_q.tolist())), 'LEAK: val query inside the train lists'
 if args.limit:
-    t_q, t_c, t_gold = t_q[:args.limit], t_c[:args.limit], t_gold[:args.limit]
+    t_q, t_c, t_gold, t_s20 = t_q[:args.limit], t_c[:args.limit], t_gold[:args.limit], t_s20[:args.limit]
     v_q, v_c, v_gold, v_neu, v_kn = v_q[:args.limit], v_c[:args.limit], v_gold[:args.limit], v_neu[:args.limit], v_kn[:args.limit]
 t_in = (t_c == t_gold[:, None]).any(1); v_in = (v_c == v_gold[:, None]).any(1)
 say(f'PH lists: train {len(t_q)} split-train queries, gold in CE top-{K} {t_in.mean():.4f} | val {len(v_q)} queries, gold in '
@@ -219,21 +228,59 @@ if args.stage == 'feats':
     sys.exit(0)
 
 # =====================================================================================================
+if args.stage == 'cevecs':
+    import subprocess
+    for tag, qs, cs in (('val', v_q, v_c), ('train', t_q, t_c)):
+        cf = os.path.join(args.out, f'ce_{tag}_cands.npz'); of = os.path.join(args.out, f'ce_{tag}_cross.npz')
+        vf = of.replace('.npz', '') + '_vecs.npy'
+        if os.path.exists(of) and os.path.exists(vf):
+            say(f'PH {of} exists, skipped')
+        else:
+            np.savez(cf, split=np.array(['train'] * len(qs)), qidx=qs, cands=cs)
+            r = subprocess.run([sys.executable, 'cross_rerank.py', '--cands', cf, '--ckpt', args.ce_ckpt, '--topn', str(K), '--bs',
+                                str(args.ce_bs), '--save_vec', '1', '--out', of])
+            if r.returncode:
+                say(f'PH FAILED: cross_rerank.py on {tag}'); sys.exit(1)
+        z = np.load(of)
+        assert (z['cands'] == cs).all() and (z['qidx'] == qs).all() and z['done'].all()
+        if tag == 'train':      # the stored CE scores of the train lists come from the same checkpoint and code
+            a, b = z['scores'].astype(np.float64), t_s20.astype(np.float64)
+            cor = np.corrcoef(a.ravel(), b.ravel())[0, 1]; md = np.abs(a - b)
+            ok = cor > 0.999 and np.median(md) < 0.05
+            say(f'PH_CE_REPRO {"OK" if ok else "DIFF"}: recomputed CE scores of the train top-{K} vs train_cross_top50.npz: corr {cor:.6f}, '
+                f'median |diff| {np.median(md):.4f}, max {md.max():.4f}, same top-1 {(np.argmax(a, 1) == np.argmax(b, 1)).mean():.4f}')
+            if not ok and not args.limit:
+                say('PH FAILED: CE vectors do not reproduce the stored CE scores'); sys.exit(1)
+    say('PH CEVECS DONE')
+    sys.exit(0)
+
+# =====================================================================================================
 # stage heads
 from sklearn.feature_extraction.text import TfidfVectorizer
 fv, ft = np.load(F_VA), np.load(F_TR)
 assert (fv['qidx'] == v_q).all() and (fv['cands'] == v_c).all() and (ft['qidx'] == t_q).all() and (ft['cands'] == t_c).all()
 
 
-def feats(f):
+def feats(f, tag):
+    ce = lambda: np.load(os.path.join(args.out, f'ce_{tag}_cross_vecs.npy'), mmap_mode='r').astype(np.float32)
     if args.feat == 'cross':
         return f['x_cross'].astype(np.float32)
     if args.feat == 'pooled':
         return f['x_pooled'].astype(np.float32)
+    if args.feat == 'ce':
+        return ce()
+    if args.feat == 'cross+ce':     # concatenated, not summed: the two vector spaces differ
+        return np.concatenate([f['x_cross'].astype(np.float32), ce()], -1)
     return np.concatenate([f['x_cross'], f['x_pooled']], -1).astype(np.float32)
 
 
-Xt, Xv = feats(ft), feats(fv)
+if args.feat in ('ce', 'cross+ce'):
+    for tag, qs, cs in (('val', v_q, v_c), ('train', t_q, t_c)):
+        z = np.load(os.path.join(args.out, f'ce_{tag}_cross.npz'))
+        assert (z['cands'] == cs).all() and (z['qidx'] == qs).all(), f'CE vectors of {tag} belong to other lists'
+Xt, Xv = feats(ft, 'train'), feats(fv, 'val')
+FT = {'cross': 'lwx', 'ce': 'CE', 'cross+ce': 'lwx+CE', 'pooled': 'lwxpool', 'both': 'lwx2'}[args.feat]
+say(f'PH head input: {FT}, {Xt.shape[-1]} dims')
 Lt, Lv = ft['logit'].astype(np.float64), fv['logit'].astype(np.float64)
 D = Xt.shape[-1]
 
@@ -304,31 +351,42 @@ man = dict(tfidf_max=args.tfidf_max, cap=cap, seed=args.seed, train_queries=int(
            rival_count_after_cap_max=int(cnt2.max()),
            share_rivals_that_are_train_gold=float(np.isin(t_c[gp_t[:, 0], gp_t[:, 2]], t_gold).mean()),
            tfidf_cos_quantiles_all_rivals={str(q_): float(np.quantile(cos_t[t_in][np.arange(K)[None] != np.argmax(t_c[t_in] == t_gold[t_in][:, None], 1)[:, None]], q_)) for q_ in (.5, .9, .95, .99)})
-json.dump(man, open(os.path.join(args.out, 'pairs_manifest.json'), 'w'), indent=1)
+json.dump(man, open(os.path.join(args.out, f'pairs_manifest_{FT}.json'), 'w'), indent=1)
 say('PH_PAIRS ' + json.dumps(man))
 
 
 # ---- heads ----
-class Pair(nn.Module):
-    def __init__(self):
-        super().__init__()
-        # no LayerNorm on the input: lwx vectors are already layer-normalised, and normalising a DIFFERENCE would blow up
-        # the tiny difference between two near-identical candidates to the same scale as a large one
-        self.m = nn.Sequential(nn.Linear(D, args.hidden), nn.GELU(), nn.Dropout(args.dropout), nn.Linear(args.hidden, 1))
-        nn.init.zeros_(self.m[-1].weight); nn.init.zeros_(self.m[-1].bias)
+def mlp(h):
+    """h: '0' = linear, '256' = one hidden layer, '256x2' = two hidden layers of 256"""
+    # no LayerNorm on the input: lwx vectors are already layer-normalised, and normalising a DIFFERENCE would blow up
+    # the tiny difference between two near-identical candidates to the same scale as a large one
+    w, n = (int(h.split('x')[0]), int(h.split('x')[1])) if 'x' in h else (int(h), 1)
+    if w == 0:
+        m = nn.Linear(D, 1); last = m
+    else:
+        layers, d_in = [], D
+        for _ in range(n):
+            layers += [nn.Linear(d_in, w), nn.GELU(), nn.Dropout(args.dropout)]; d_in = w
+        m = nn.Sequential(*layers, nn.Linear(w, 1)); last = m[-1]
+    nn.init.zeros_(last.weight); nn.init.zeros_(last.bias)          # correction starts at exactly 0
+    return m
 
-    def forward(self, a, b):                    # antisymmetric: logit(a, b) = -logit(b, a); 0 at the start
+
+nparams = lambda h: sum(p_.numel() for p_ in mlp(h).parameters())
+
+
+class Pair(nn.Module):
+    def __init__(self, h):
+        super().__init__(); self.m = mlp(h)
+
+    def forward(self, a, b):                    # antisymmetric: logit(a, b) = -logit(b, a); 0 at the start (linear: 2 w.(a-b))
         d = a - b
         return (self.m(d) - self.m(-d)).squeeze(-1)
 
 
 class Resid(nn.Module):
-    def __init__(self):
-        super().__init__()
-        # no LayerNorm on the input: lwx vectors are already layer-normalised, and normalising a DIFFERENCE would blow up
-        # the tiny difference between two near-identical candidates to the same scale as a large one
-        self.m = nn.Sequential(nn.Linear(D, args.hidden), nn.GELU(), nn.Dropout(args.dropout), nn.Linear(args.hidden, 1))
-        nn.init.zeros_(self.m[-1].weight); nn.init.zeros_(self.m[-1].bias)
+    def __init__(self, h):
+        super().__init__(); self.m = mlp(h)
 
     def forward(self, x):                       # (B, K, D) -> (B, K)
         return self.m(x).squeeze(-1)
@@ -344,16 +402,16 @@ def tie_pairs(C, G, inlist, n, rng):
     return np.array(out, np.int64)
 
 
-def train_pair(X, C, G, inlist, gp, tie, tag):
+def train_pair(X, C, G, inlist, gp, tie, tag, h, ho_frac, epochs, batch):
     """gp: (q, gold pos, rival pos); tie: (q, j1, j2) with target .5 or None. 10% of queries held out to pick the epoch."""
     torch.manual_seed(args.seed); r_ = np.random.default_rng(args.seed)
-    qs = np.unique(gp[:, 0]); ho = set(r_.choice(qs, max(1, len(qs) // 10), replace=False).tolist())
+    qs = np.unique(gp[:, 0]); ho = set(r_.choice(qs, max(1, int(len(qs) * ho_frac)), replace=False).tolist())
     rows = [(q, a, b, 1.0) for q, a, b in gp] + ([(q, a, b, 0.5) for q, a, b in tie] if tie is not None else [])
     rows = np.array(rows, np.float64)
     is_ho = np.array([int(q) in ho for q in rows[:, 0]])
     tr, va = rows[~is_ho], rows[is_ho]
     Xg = torch.tensor(X, device=dev)
-    net = Pair().to(dev); opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
+    net = Pair(h).to(dev); opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
 
     def batch_loss(R, train_mode):
         q, a, b, y = (torch.tensor(R[:, i], device=dev) for i in range(4))
@@ -364,11 +422,11 @@ def train_pair(X, C, G, inlist, gp, tie, tag):
         return F.binary_cross_entropy_with_logits(lo, Y), lo, Y
 
     best, best_state, hist = 1e9, None, []
-    for ep in range(args.epochs + 1):
+    for ep in range(epochs + 1):
         if ep:
             net.train(); pm = r_.permutation(len(tr))
-            for i in range(0, len(tr), args.batch):
-                loss, _, _ = batch_loss(tr[pm[i:i + args.batch]], True)
+            for i in range(0, len(tr), batch):
+                loss, _, _ = batch_loss(tr[pm[i:i + batch]], True)
                 opt.zero_grad(); loss.backward(); opt.step()
         net.eval()
         with torch.no_grad():
@@ -379,9 +437,9 @@ def train_pair(X, C, G, inlist, gp, tie, tag):
         if l_.item() < best - 1e-4:
             best, best_state = l_.item(), {k_: v.clone() for k_, v in net.state_dict().items()}
     net.load_state_dict(best_state)
-    say(f'PH train {tag}: {len(tr)} pairs ({int((tr[:, 3] == 0.5).sum())} ties), held-out gold-pair BCE/acc by epoch {hist} -> epoch '
-        f'{min(hist, key=lambda h: h[1])[0]}')
-    return net
+    say(f'PH train {tag} hidden {h} ({nparams(h)} params): {len(tr)} pairs ({int((tr[:, 3] == 0.5).sum())} ties) from '
+        f'{len(qs) - len(ho)} queries, held-out {len(ho)} queries; gold-pair BCE/acc by epoch {hist} -> epoch {min(hist, key=lambda e: e[1])[0]}')
+    return net, best
 
 
 @torch.no_grad()
@@ -398,16 +456,16 @@ def pair_corr(net, X):
     return out - out.mean(1, keepdims=True)
 
 
-def train_resid(X, L, C, G, inlist, cosg, tag):
+def train_resid(X, L, C, G, inlist, cosg, tag, h, ho_frac, epochs, batch):
     torch.manual_seed(args.seed); r_ = np.random.default_rng(args.seed)
-    qs = np.where(inlist)[0]; ho = r_.choice(qs, max(1, len(qs) // 10), replace=False); trq = np.setdiff1d(qs, ho)
+    qs = np.where(inlist)[0]; ho = r_.choice(qs, max(1, int(len(qs) * ho_frac)), replace=False); trq = np.setdiff1d(qs, ho)
     gpos = torch.tensor(np.argmax(C == G[:, None], 1), device=dev)
     Xg = torch.tensor(X, device=dev)
     Lz = (L - L.mean(1, keepdims=True)) / (L.std(1, keepdims=True) + 1e-9)
     Lg = torch.tensor(Lz, device=dev, dtype=torch.float32)
     mask = torch.tensor((cosg >= args.tfidf_max) if args.tfidf_max > 0 else np.zeros_like(cosg, bool), device=dev)
     mask[torch.arange(len(C), device=dev), gpos] = False             # the gold itself stays
-    net = Resid().to(dev); opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
+    net = Resid(h).to(dev); opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
 
     def loss_of(idx):
         idx = torch.tensor(idx, device=dev)
@@ -415,11 +473,11 @@ def train_resid(X, L, C, G, inlist, cosg, tag):
         return F.cross_entropy(s, gpos[idx]), s
 
     best, best_state, hist = 1e9, None, []
-    for ep in range(args.epochs + 1):
+    for ep in range(epochs + 1):
         if ep:
             net.train(); pm = r_.permutation(trq)
-            for i in range(0, len(pm), 256):
-                l_, _ = loss_of(pm[i:i + 256]); opt.zero_grad(); l_.backward(); opt.step()
+            for i in range(0, len(pm), batch):
+                l_, _ = loss_of(pm[i:i + batch]); opt.zero_grad(); l_.backward(); opt.step()
         net.eval()
         with torch.no_grad():
             l_, s = loss_of(ho)
@@ -428,8 +486,9 @@ def train_resid(X, L, C, G, inlist, cosg, tag):
         if l_.item() < best - 1e-4:
             best, best_state = l_.item(), {k_: v.clone() for k_, v in net.state_dict().items()}
     net.load_state_dict(best_state)
-    say(f'PH train {tag}: {len(trq)} lists, held-out CE/top1 by epoch {hist} -> epoch {min(hist, key=lambda h: h[1])[0]}')
-    return net
+    say(f'PH train {tag} hidden {h} ({nparams(h)} params): {len(trq)} lists, held-out {len(ho)} lists; CE/top1 by epoch {hist} '
+        f'-> epoch {min(hist, key=lambda e: e[1])[0]}')
+    return net, best
 
 
 @torch.no_grad()
@@ -450,57 +509,131 @@ say(f'PH base (neutral prior + {args.lw_w} z(lwx)): R@10 {h_base.mean():.4f} wit
     f'lwx val scores (lwx report: .7670) | train-product share of top-10 {share(base):.3f} | in-list misses {int((v_in & ~h_base).sum())}')
 LAMS = (0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0)
 
+# ---- cue-type tags of val (gold, rival) pairs: which kind of review evidence could tell the two apart ----
+# number/size: a number or size word of the reviews appears in the title+features of exactly one of the two products
+# color: a color word of the reviews appears in exactly one of the two; brand: the reviews name the store of one of them
+# (stores differ). Tags can overlap; 'none' = no tag. Cheap lexical tags, a description of the pairs, not a model input.
+import re as _re
+COLORS = set('black white red blue green yellow orange purple pink brown gray grey silver gold beige navy teal ivory cream tan khaki '
+             'maroon turquoise aqua charcoal bronze copper rose coral lavender mint olive burgundy clear walnut espresso'.split())
+SIZEW = set('small medium large xl xxl queen king twin full inch inches oz ounce quart quarts gallon liter cup cups pack pair piece '
+            'pieces ft feet foot cm mm lb lbs pound pounds count'.split())
+toks = lambda t: set(_re.findall(r'[a-z]+|\d+(?:\.\d+)?', t.lower()))
+_pt = {}
+def ptoks(i):
+    if i not in _pt:
+        _pt[i] = toks((cat[i].get('title') or '') + ' ' + clean(cat[i].get('features')))
+    return _pt[i]
+store = lambda i: (cat[i].get('store') or '').strip().lower()
+pq, pg, pr, tag_num, tag_col, tag_brand = [], [], [], [], [], []
+for qi in np.where(v_in)[0]:
+    rtext = ' '.join(clean(r['text']) for r in train[v_q[qi]]['reviews']).lower(); rt = toks(rtext)
+    rnum = {w for w in rt if w[0].isdigit() or w in SIZEW}; rcol = rt & COLORS
+    g = int(np.argmax(v_c[qi] == v_gold[qi])); gi = int(v_gold[qi]); gt = ptoks(gi); sg = store(gi)
+    for j in range(K):
+        if j == g:
+            continue
+        ri = int(v_c[qi, j]); xo = gt ^ ptoks(ri); sr = store(ri)
+        named = lambda s_: len(s_) >= 3 and _re.search(r'\b' + _re.escape(s_) + r'\b', rtext) is not None
+        pq.append(qi); pg.append(g); pr.append(j)
+        tag_num.append(bool(rnum & xo)); tag_col.append(bool(rcol & xo)); tag_brand.append(sg != sr and (named(sg) or named(sr)))
+pq, pg, pr = map(np.array, (pq, pg, pr))
+TAGS = {'number/size': np.array(tag_num), 'color': np.array(tag_col), 'brand': np.array(tag_brand)}
+TAGS['none'] = ~(TAGS['number/size'] | TAGS['color'] | TAGS['brand'])
+say('PH cue tags of val gold-vs-rival pairs: ' + ', '.join(f'{k_} {int(m_.sum())} ({m_.mean():.1%})' for k_, m_ in TAGS.items()) +
+    f' of {len(pq)} pairs; rival above gold in the base: ' + ', '.join(f'{k_} {int((m_ & (base[pq, pr] > base[pq, pg])).sum())}' for k_, m_ in TAGS.items()))
+
+
+def cue_report(tag, corr, final):
+    """pair accuracy per cue type: head alone (gold's correction > rival's) on all pairs; on HARD pairs (rival above gold in the
+    base) the share the head orders right, and the share the final CV2 score (base + per-fold lambda * z(corr)) fixes"""
+    cg, cr = corr[pq, pg], corr[pq, pr]
+    right = (cg > cr) + 0.5 * (cg == cr)
+    hard = base[pq, pr] > base[pq, pg]; fixed = final[pq, pg] > final[pq, pr]
+    say(f'PH_CUE {tag}: ' + ' | '.join(f'{k_}: head acc {right[m_].mean():.3f} (n {int(m_.sum())}), hard {int((m_ & hard).sum())} '
+                                       f'head right {right[m_ & hard].mean() if (m_ & hard).any() else float("nan"):.3f} '
+                                       f'fixed {fixed[m_ & hard].mean() if (m_ & hard).any() else float("nan"):.3f}' for k_, m_ in TAGS.items()))
+
 
 def report(tag, corr):
     zc = zs(corr)
     res = {l: r10(base + l * zc, v_c, v_gold) for l in LAMS}
-    cv = np.zeros(len(v_q), bool); picks = []
+    cv = np.zeros(len(v_q), bool); picks = []; final = base.copy()
     for f in (0, 1):
         bl = max(res, key=lambda l: res[l][fold != f].mean()); picks.append(bl)
         # lambda = 0 allowed too: pick it when no lambda beats the base on the other fold
         if res[bl][fold != f].mean() <= h_base[fold != f].mean():
             cv[fold == f] = h_base[fold == f]; picks[-1] = 0
         else:
-            cv[fold == f] = res[bl][fold == f]
+            cv[fold == f] = res[bl][fold == f]; final[fold == f] = (base + bl * zc)[fold == f]
     bl = max(res, key=lambda l: res[l].mean())
     rescued = int((v_in & ~h_base & cv).sum()); broken = int((h_base & ~cv).sum())
     say(f'PH_EVAL {tag}: in-sample ' + ' '.join(f'{l}:{v.mean():.4f}' for l, v in res.items()) +
         f' | CV2 {cv.mean():.4f} ({cv.mean() - h_base.mean():+.4f} vs base {h_base.mean():.4f}) lambda per fold {picks} | won {int((cv & ~h_base).sum())} '
         f'lost {broken} | in-list misses rescued {rescued}/{int((v_in & ~h_base).sum())} | train-product share top-10 {share(base + bl * zc):.3f} '
         f'(base {share(base):.3f}) | R@1 base {top1(base, v_c, v_gold).mean():.4f} -> {top1(base + bl * zc, v_c, v_gold).mean():.4f}')
-    np.savez(os.path.join(args.out, f'val_corr_{tag}.npz'), qidx=v_q, cands=v_c, corr=corr.astype(np.float32), gold=v_gold)
+    cue_report(tag, corr, final)
+    np.savez(os.path.join(args.out, f'val_corr_{tag}.npz'.replace('[', '_').replace(']', '').replace(' ', '_').replace('/', '-')), qidx=v_q, cands=v_c, corr=corr.astype(np.float32), gold=v_gold)
     return cv.mean()
+
+
+GRID, GRID_XF = args.hidden_grid.split(','), args.hidden_grid_xf.split(',')
+say('PH capacities (train-query heads): ' + ', '.join(f'hidden {h} = {nparams(h)} params' for h in GRID) + f' (input {D} dims)')
+say('PH capacities (val cross-fit heads): ' + ', '.join(f'hidden {h} = {nparams(h)} params' for h in GRID_XF))
+
+
+def fit(kind, tag, xf, **kw):
+    """train every capacity, keep the one with the lowest INNER held-out loss; also return the linear head as baseline"""
+    fits = {}
+    grid = GRID_XF if xf else GRID
+    if xf:
+        ho_frac, epochs, batch = args.ho_frac_xf, args.epochs_xf, (args.batch_xf if kind == 'pair' else 32)
+    else:
+        ho_frac, epochs, batch = args.ho_frac, args.epochs, (args.batch if kind == 'pair' else 256)
+    for h in grid:
+        fits[h] = (train_pair if kind == 'pair' else train_resid)(tag=tag, h=h, ho_frac=ho_frac, epochs=epochs, batch=batch, **kw)
+    hb = min(fits, key=lambda h: fits[h][1])
+    say(f'PH_CAPACITY {tag}: inner held-out loss ' + ' '.join(f'h{h}:{fits[h][1]:.4f}' for h in grid) + f' -> hidden {hb}')
+    return hb, {h: f_[0] for h, f_ in fits.items()}
+
+
+def corr_of(kind, net, X):
+    return pair_corr(net, X) if kind == 'pair' else resid_corr(net, X)
 
 
 vars_ = args.variants.split(',')
 for vt in [v for v in vars_ if not v.endswith('XF')]:
-    if vt in ('V1', 'V2'):
+    kind = 'pair' if vt in ('V1', 'V2') else 'resid'
+    if kind == 'pair':
         tie = tie_pairs(t_c, t_gold, t_in, len(gp_t), np.random.default_rng(args.seed + 1)) if vt == 'V2' else None
-        net = train_pair(Xt, t_c, t_gold, t_in, gp_t, tie, vt)
-        corr = pair_corr(net, Xv)
+        hb, nets = fit(kind, vt, False, X=Xt, C=t_c, G=t_gold, inlist=t_in, gp=gp_t, tie=tie)
     else:
-        net = train_resid(Xt, Lt, t_c, t_gold, t_in, cos_t, vt)
-        corr = resid_corr(net, Xv)
-    torch.save({'state': net.state_dict(), 'args': vars(args), 'D': D}, os.path.join(args.out, f'head_{vt}.pt'))
-    report(vt, corr)
+        hb, nets = fit(kind, vt, False, X=Xt, L=Lt, C=t_c, G=t_gold, inlist=t_in, cosg=cos_t)
+    for h, net in nets.items():               # every size is reported; '*' marks the one the inner held-out picked
+        torch.save({'state': net.state_dict(), 'hidden': h, 'args': vars(args), 'D': D}, os.path.join(args.out, f'head_{vt}_{FT}_h{h}.pt'))
+        report(f'{vt}[{FT}] h{h}{"*" if h == hb else ""}', corr_of(kind, net, Xv))
 
-# cross-fitted on val: head trained on one val fold, applied to the other (no lwx-training-query bias)
+# cross-fitted on val: head trained on one val fold, applied to the other (no lwx-training-query bias).
+# capacity and epoch are chosen on held-out queries INSIDE the training fold; the evaluation fold is never looked at.
 xf = [v for v in vars_ if v.endswith('XF')]
 if xf:
     cos_v = cos_to_gold(v_c, v_gold)
     for vt in xf:
-        corr = np.zeros((len(v_q), K))
+        kind = 'pair' if vt in ('V1XF', 'V2XF') else 'resid'
+        corr = np.zeros((len(v_q), K)); per = {h: np.zeros((len(v_q), K)) for h in GRID_XF}; hbs = []
         for f in (0, 1):
-            tr_m = (fold != f)
-            sel = np.where(tr_m)[0]
-            if vt in ('V1XF', 'V2XF'):
+            sel = np.where(fold != f)[0]
+            if kind == 'pair':
                 gp, _, _ = make_pairs(v_c[sel], v_gold[sel], v_in[sel], None)
                 tie = tie_pairs(v_c[sel], v_gold[sel], v_in[sel], len(gp), np.random.default_rng(args.seed + 1)) if vt == 'V2XF' else None
-                net = train_pair(Xv[sel], v_c[sel], v_gold[sel], v_in[sel], gp, tie, f'{vt} fold{f}')
-                corr[fold == f] = pair_corr(net, Xv[fold == f])
+                hb, nets = fit(kind, f'{vt} fold{f}', True, X=Xv[sel], C=v_c[sel], G=v_gold[sel], inlist=v_in[sel], gp=gp, tie=tie)
             else:
-                net = train_resid(Xv[sel], Lv[sel], v_c[sel], v_gold[sel], v_in[sel], cos_v[sel], f'{vt} fold{f}')
-                corr[fold == f] = resid_corr(net, Xv[fold == f])
-            torch.save({'state': net.state_dict(), 'args': vars(args), 'D': D}, os.path.join(args.out, f'head_{vt}_fold{f}.pt'))
-        report(vt, corr)
+                hb, nets = fit(kind, f'{vt} fold{f}', True, X=Xv[sel], L=Lv[sel], C=v_c[sel], G=v_gold[sel], inlist=v_in[sel], cosg=cos_v[sel])
+            for h, net in nets.items():
+                per[h][fold == f] = corr_of(kind, net, Xv[fold == f])
+                torch.save({'state': net.state_dict(), 'hidden': h, 'args': vars(args), 'D': D}, os.path.join(args.out, f'head_{vt}_{FT}_h{h}_fold{f}.pt'))
+            corr[fold == f] = per[hb][fold == f]; hbs.append(hb)
+        report(f'{vt}[{FT}] picked h{hbs[0]}/h{hbs[1]}', corr)
+        for h in GRID_XF:
+            report(f'{vt}[{FT}] h{h}', per[h])
 say('PH HEADS DONE')

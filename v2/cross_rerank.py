@@ -67,7 +67,8 @@ class ModernCross(nn.Module):
 
 
 model = ModernCross(AutoModel.from_config(cfg, attn_implementation='sdpa'))
-state = torch.load(args.ckpt, map_location='cpu', weights_only=False)['model_state_dict']
+state = torch.load(args.ckpt, map_location='cpu', weights_only=False)
+state = state.get('model_state_dict', state)   # full checkpoint or bare state dict (cross_epoch02_weights.pt)
 missing = model.load_state_dict({k: v for k, v in state.items() if not k.startswith('aspect_heads')}, strict=True)
 model.to(dev).eval()
 
