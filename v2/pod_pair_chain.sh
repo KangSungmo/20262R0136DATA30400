@@ -50,7 +50,7 @@ if [ $RC != 0 ]; then echo "failed run: waiting 60 min before the pod is removed
 if [ $CRC = 0 ] && grep -q "^MISSING/size mismatch: 0$" $W/logs/pair_check.log && grep -q "^above 2GB: 0$" $W/logs/pair_check.log && [ ! -f $W/NO_TERMINATE ]; then
   echo "PAIR_WRAPUP OK: backup verified, removing the pod $(date)"; sleep 5
   shred -u $W/.gh_token
-  runpodctl remove pod "$RUNPOD_POD_ID"
+  runpodctl remove pod "$RUNPOD_POD_ID" || { echo "remove failed, trying stop"; runpodctl stop pod "$RUNPOD_POD_ID"; }
 else
   echo "PAIR_WRAPUP: pod NOT removed (check rc $CRC, NO_TERMINATE $( [ -f $W/NO_TERMINATE ] && echo yes || echo no )) $(date)"
 fi
