@@ -14,7 +14,7 @@ Two facts about the data drive this stage:
              normalization runs over val + test queries) and grid-search weights.
 --mode test: write the Kaggle CSV with the chosen weights.
 """
-import argparse, csv, json, os
+import argparse, csv, json, os, sys
 import numpy as np
 from common import load_all, load_split, OUT_DIR, save_manifest
 
@@ -55,6 +55,12 @@ p.add_argument('--bg_seed', type=int, default=0)
 p.add_argument('--bg_train', type=int, default=0, help='val: add this many split-train queries as extra background rows (diagnostic only)')
 p.add_argument('--val_alone', type=int, default=0, help='val: inverted softmax over the val queries only (no test rows): '
                'what happens when the pipeline is run on a small stand-alone query file')
+p.add_argument('--bias_diag', type=int, default=0, help='val: run bias_diag.py (CE-version blends / separate signals / '
+               'cascade / ce_r1 bias removal / per-signal hub correction) on the fused features and exit')
+p.add_argument('--ce', nargs='*', default=[], help='bias_diag: name=val_cross file per CE version, e.g. old=... ce_r1=...')
+p.add_argument('--negs', default='', help='bias_diag: negs.npz of the retrained CE whose bias is removed')
+p.add_argument('--negs_name', default='ce_r1')
+p.add_argument('--negs_hard', type=int, default=10, help='bias_diag: hard negatives per group in --negs')
 p.add_argument('--bn_fixed', default='', help='val: skip the weight search and use this params json (w, a, t)')
 args = p.parse_args()
 
@@ -283,6 +289,10 @@ if args.mode == 'val':
     print('candidate recall (gold in union):', float(np.mean([g in C[r] for r, g in enumerate(gold)])))
     for n, f in zip(names, feats):
         print(f'{n:30s} raw {recall(f):.4f}  inv-softmax {recall(inv_softmax(f, 0.8, 1.0)):.4f}')
+    if args.bias_diag:
+        import bias_diag
+        bias_diag.run(globals())
+        sys.exit(0)
     import itertools
     steps = np.arange(0, 1.01, 0.1 if len(feats) <= 4 else 0.2)
     grid_w = [list(w) + [round(1 - sum(w), 2)] for w in itertools.product(steps, repeat=len(feats) - 1)
