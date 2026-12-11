@@ -14,7 +14,7 @@ Union files come from fuse.py --save_union (cands, valid, base=final score, gold
 """
 import argparse, csv, json, os
 import numpy as np
-from common import load_all, load_split, doc_text, OUT_DIR, save_manifest
+from common import load_all, load_split, doc_text, clean, OUT_DIR, save_manifest
 
 p = argparse.ArgumentParser()
 p.add_argument('--union', required=True)
@@ -43,6 +43,11 @@ p.add_argument('--queries', default='', help='test mode: query json to use inste
 p.add_argument('--doc_emb', default='', help='dense npz with doc_emb: adds a second era model (ridge on product '
                'embeddings) and blends it with the TF-IDF one on out-of-fold predictions')
 p.add_argument('--era_out', default=os.path.join(OUT_DIR, 'era_pred'))
+p.add_argument('--era_cal', type=int, default=0, help='1 = calibrated era for products without known dates: (a) the ridge '
+               'estimate is stacked with the review dates of the same store and of the most similar train products, (b) every '
+               'item gets its OWN Laplace scale (expected error of its estimate, from out-of-fold errors binned by the estimated '
+               'year) instead of one scale for all items')
+p.add_argument('--cal_bins', type=int, default=10)
 p.add_argument('--dump', default='', help='write the per-candidate scores of the top-K (cands, Z, era terms, final score) '
                'to this npz; used by listwise_rerank.py')
 args = p.parse_args()
@@ -116,6 +121,54 @@ if args.doc_emb:
     print('ERA blend weights (tfidf, embedding, intercept):', wb.round(3))
     oof = A @ wb; pred = np.c_[pred, pred_e, np.ones(N)] @ wb
     report('blend', pred)
+item_scale = None
+if args.era_cal:
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    fit_items = q_item[fi]; yf = y[fi]
+    pos = np.full(N, -1); pos[fit_items] = np.arange(len(fi))               # position among the fit products, -1 = not one
+    # same-store dates (leave-one-out for the fit products themselves)
+    store = [clean(c.get('store') or '').lower() for c in cat]
+    by_store = {}
+    for k, it in enumerate(fit_items):
+        by_store.setdefault(store[it], []).append(k)
+    st = np.full((N, 3), np.nan); st[:, 1] = 0
+    for i in range(N):
+        ks = [k for k in by_store.get(store[i], []) if k != pos[i]] if store[i] else []
+        if ks:
+            st[i] = (yf[ks].mean(), len(ks), yf[ks].std() if len(ks) > 1 else np.nan)
+    # dates of the 20 most similar fit products (word TF-IDF cosine, the item itself excluded)
+    KN = 20
+    Xf = Xw[fit_items].T.tocsr()
+    k_sim = np.zeros((N, KN)); k_y = np.zeros((N, KN))
+    for s0 in range(0, N, 2000):
+        D = (Xw[s0:s0 + 2000] @ Xf).toarray()
+        me = pos[s0:s0 + 2000]
+        D[np.where(me >= 0)[0], me[me >= 0]] = -1
+        o_ = np.argpartition(-D, KN, 1)[:, :KN]; s_ = np.take_along_axis(D, o_, 1); oo = np.argsort(-s_, 1)
+        k_sim[s0:s0 + 2000] = np.take_along_axis(s_, oo, 1); k_y[s0:s0 + 2000] = yf[np.take_along_axis(o_, oo, 1)]
+    w_ = np.maximum(k_sim, 1e-6)
+    side = np.c_[st, k_y[:, 0], k_y[:, :3].mean(1), k_y[:, :10].mean(1), (k_y * w_).sum(1) / w_.sum(1), k_sim[:, 0],
+                 k_sim[:, :5].mean(1), k_y.std(1)]
+    feats = lambda items, ridge: np.c_[ridge, side[items], ridge - k_y[items, :5].mean(1)]
+    hgb = lambda: HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=50, random_state=0)
+    Xs = feats(fit_items, oof)
+    st_oof = np.zeros(len(fi))
+    for a_, b_ in KFold(5, shuffle=True, random_state=1).split(fi):
+        st_oof[b_] = hgb().fit(Xs[a_], yf[a_]).predict(Xs[b_])
+    report('ridge before stacking', pred)
+    pred = hgb().fit(Xs, yf).predict(feats(np.arange(N), pred)); oof = st_oof
+    report('stacked (ridge + store dates + similar-product dates)', pred)
+    edges = np.quantile(oof, np.linspace(0, 1, args.cal_bins + 1)[1:-1])
+    err = np.abs(yf - oof); bi = np.digitize(oof, edges)
+    bin_mae = np.array([err[bi == k].mean() for k in range(args.cal_bins)])
+    item_scale = bin_mae[np.digitize(pred, edges)]
+    print('ERA_CAL item scale (expected error in years) by estimated year: ' +
+          ' '.join(f'<{e:.1f}:{m:.2f}' for e, m in zip(edges, bin_mae)) + f' later:{bin_mae[-1]:.2f}')
+    if args.mode == 'val':
+        v = np.where(~fit)[0]; ev = np.abs(y[v] - pred[q_item[v]]); sv = item_scale[q_item[v]]
+        qs = np.quantile(sv, [.25, .5, .75])
+        print('ERA_CAL check on unseen val products, actual error by quartile of the item scale: ' +
+              ' '.join(f'{ev[(sv > lo) & (sv <= hi)].mean():.2f}' for lo, hi in zip([-1, *qs], [*qs, 99])))
 r2 = 1 - ((y[fi] - oof) ** 2).sum() / ((y[fi] - y[fi].mean()) ** 2).sum()
 b_pred = float(np.abs(y[fi] - oof).mean())                       # query median vs predicted era, true pairs
 perm = np.argsort(rng.random(TS_tr.shape), 1); S = np.take_along_axis(TS_tr, perm, 1)
@@ -144,7 +197,10 @@ with warnings.catch_warnings():
     warnings.simplefilter('ignore', RuntimeWarning)
     q_med = np.nanmedian(Qd, 1)[:, None]
 llr = lambda gap, b: -np.abs(gap) / b + np.abs(gap) / b_rand - np.log(b / b_rand)
-L_pred = np.nan_to_num(llr(pred[Ck] - q_med, b_pred), nan=0.0)
+if item_scale is None:
+    L_pred = np.nan_to_num(llr(pred[Ck] - q_med, b_pred), nan=0.0)
+else:   # per-item scale, kept below the random-pair scale so that a closer date never counts against an item
+    L_pred = np.nan_to_num(llr(pred[Ck] - q_med, np.minimum(item_scale, 0.9 * b_rand)[Ck]), nan=0.0)
 kn = ~np.isnan(known_date[Ck])
 lam_known = args.lam if args.lam_known < 0 else args.lam_known
 if args.known_feat == 'median':
