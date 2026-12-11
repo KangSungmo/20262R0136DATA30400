@@ -329,6 +329,53 @@ if BE_S is not None:
     BEPICK['BE sent max (no CE)'] = bm
 FEATS.update(BEPICK)
 
+# ---- pick agreement (Alex's pilot): do BE / BM25 / BE+BM25 find the same meaningful sentence as the CE?
+# reference = the CE's decisive sentence for the gold (largest CE margin gold - best other candidate), and the CE's top sentence for the gold
+WTOK = re.compile(r"[a-z0-9]+")
+cand_tok = {int(i): WTOK.findall(metadata_text(cat[int(i)]).lower()) for i in np.unique(C)}
+dfc = Counter()
+for c_ in cat:
+    dfc.update(set(WTOK.findall(metadata_text(c_).lower())))
+avgdl = np.mean([len(v) for v in cand_tok.values()])
+def bm25(sent_t, doc_t, k1=1.2, b=0.75):
+    tf = Counter(doc_t); dl = len(doc_t); sc = 0.0
+    for w in set(WTOK.findall(sent_t.lower())):
+        if tf[w]:
+            idf_ = np.log(1 + (len(cat) - dfc[w] + .5) / (dfc[w] + .5))
+            sc += idf_ * tf[w] * (k1 + 1) / (tf[w] + k1 * (1 - b + b * dl / avgdl))
+    return sc
+BM_S = np.zeros_like(sS)
+for n, (qi, r, j) in enumerate(skeys):
+    BM_S[n] = [bm25(SENTS[qi][r][j], cand_tok[int(c_)]) for c_ in C[qi]]
+def zq(X, ns):                                         # z over a query's (sentence, candidate) block
+    B_ = X[ns]; return (B_ - B_.mean()) / (B_.std() + 1e-9)
+methods = {'CE (top sentence)': lambda ns: sS[ns], 'BM25': lambda ns: BM_S[ns], 'random': lambda ns: s_rand[ns][:, None] + 0 * sS[ns]}
+if BE_S is not None:
+    methods['BE'] = lambda ns: BE_S[ns]
+    methods['BE+BM25 (z sum)'] = lambda ns: zq(BE_S, ns) + zq(BM_S, ns)
+rows_ = []
+for qi, ns in by_q.items():
+    if qi not in dec:
+        continue
+    ns = np.array(ns); g = gpos[qi]
+    ref_dec = int(np.where(ns == dec[qi])[0][0])
+    rev_of = np.array([skeys[n][1] for n in ns])
+    out_ = {}
+    for mname, fn in methods.items():
+        X = fn(ns)
+        top_g = np.argsort(-X[:, g], kind='stable')                  # sentences most similar to the gold
+        marg = X[:, g] - np.delete(X, g, 1).max(1)                   # sentences that separate gold from the best rival
+        top_m = np.argsort(-marg, kind='stable')
+        out_[mname] = (ref_dec in top_g[:1], ref_dec in top_g[:3], ref_dec in top_m[:1], ref_dec in top_m[:3],
+                       rev_of[top_m[0]] == rev_of[ref_dec])
+    rows_.append(out_)
+say(f'\nCRD PICK: {len(rows_)} queries (gold in top-{K}), reference = CE decisive sentence (largest CE margin gold vs best rival); '
+    f'sentences per query median {np.median([len(by_q[q]) for q in dec]):.0f}')
+say('CRD PICK columns: hit@1 / hit@3 when the method ranks sentences by similarity to the gold | hit@1 / hit@3 by its own gold-vs-rival margin | same review as reference (margin pick)')
+for mname in methods:
+    a = np.array([r_[mname] for r_ in rows_], float).mean(0)
+    say(f'CRD PICK {mname:20s} sim-to-gold {a[0]:.3f} / {a[1]:.3f} | margin {a[2]:.3f} / {a[3]:.3f} | same review {a[4]:.3f}')
+
 bases = [('era prior (kde)', ERA)]
 if NEU is not None:
     bases.insert(0, ('neutral prior', NEU))

@@ -2,6 +2,7 @@
 # Per-review / per-sentence CE diagnostic on the rented GPU pod (val only, ~0.3-0.5 h GPU on an H100).
 #   . /workspace/pod_env.sh && read -s GH_TOKEN && export GH_TOKEN
 #   bash pod_crd.sh                 log /workspace/logs/pod_crd.log, last line POD_CRD DONE (or POD_CRD FAILED)
+#   LIMIT=300 bash pod_crd.sh       pilot on the first 300 val queries (~5 min GPU), out dir ce_review_diag_n300
 #   STOP=1 bash pod_crd.sh          stop the pod afterwards
 # Needs in v2_outputs (pulled from the draft release pod-io when missing): era_dump_val.npz, cross_epoch02_weights.pt;
 # optional lw_lwx/val_scores_k20.npz (adds the lwx base). Resumable: rerun the same command.
@@ -28,8 +29,9 @@ ls -ld $S/dense_val_rr01_model $S/dense_val_rr01.npz || echo "no rr01 bi-encoder
 [ -f $O/lw_lwx/val_scores_k20.npz ] || python pod_io.py pull lw_lwx/val_scores_k20.npz || echo "no lwx val scores: lwx base skipped"
 python ce_review_diag.py $BE --limit 8 --k 5 --out $O/ce_review_diag_smoke || fail "smoke test"
 rm -rf $O/ce_review_diag_smoke
-python ce_review_diag.py $BE || fail "ce_review_diag.py"
-cp $LOG $O/ce_review_diag/run.log
-python pod_io.py push $O/ce_review_diag/full.npz $O/ce_review_diag/rev.npz $O/ce_review_diag/sent.npz $(ls $O/ce_review_diag/be_sent.npz 2>/dev/null) $O/ce_review_diag/run.log || fail "push"
+D=$O/ce_review_diag${LIMIT:+_n$LIMIT}
+python ce_review_diag.py $BE ${LIMIT:+--limit $LIMIT} --out $D || fail "ce_review_diag.py"
+cp $LOG $D/run.log
+python pod_io.py push $D/full.npz $D/rev.npz $D/sent.npz $(ls $D/be_sent.npz 2>/dev/null) $D/run.log || fail "push"
 echo "POD_CRD DONE $(date)"
 if [ "${STOP:-0}" = 1 ]; then echo "stopping this pod"; runpodctl stop pod "$RUNPOD_POD_ID"; fi
