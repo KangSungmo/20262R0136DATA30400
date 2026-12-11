@@ -21,7 +21,14 @@ p.add_argument('--full_lams', type=float, nargs='*', default=[], help='files <pr
                '(every category has 20 test answers among its n_c train products and 20 among its ~60 other products)')
 p.add_argument('--split_base', default='', help='submission csv: write <prefix>_split_train<size>.csv copies in which only the train '
                'products of <size>-categories are kept (all other slots get fillers) -> Kaggle score = hits on answers of that kind')
+p.add_argument('--match_T', type=float, nargs='*', default=[], help='files <prefix>_match_T<x>.csv: one answer per product (match_lib.py) '
+               'with the prior of the guessed design: train products are an answer with probability min(20 / n_c, 1), other products 1/3')
+p.add_argument('--compete_T', type=float, nargs='*', default=[], help='files <prefix>_compete_T<x>.csv: the same matching with ONE prior for all '
+               'products (no use of the category sizes): only "a product many queries ask for is pushed down"')
+p.add_argument('--match_cap', type=float, default=0.9, help='largest prior probability used in the matching')
+p.add_argument('--base_check', default='', help='submission csv that the top-10 of the dump has to reproduce (stops if not)')
 args = p.parse_args()
+from match_lib import match_adjust
 cat, train, test = load_all()
 ids = [c['item_id'] for c in cat]; item_index = {x: i for i, x in enumerate(ids)}
 cnt = collections.Counter(q['category_path'] for q in train)
@@ -67,6 +74,12 @@ def write(out, T):
 
 base = top10(S)
 describe('base ranking', base)
+if args.base_check:
+    rows = list(csv.reader(open(args.base_check)))[1:]
+    B0 = np.array([[item_index[x] for x in r[1:11]] for r in rows])
+    same = float(np.mean((B0 == base).all(1)))
+    print(f'PRIOR_REPRO {"OK" if same == 1.0 else "DIFF"}: {same:.4f} of the queries have the same ordered top-10 as {args.base_check}')
+    assert same == 1.0, 'the dump is not the ranking of the base file'
 if args.split_base:
     rows = list(csv.reader(open(args.split_base)))[1:]
     B = np.array([[item_index[x] for x in r[1:11]] for r in rows])
@@ -93,4 +106,16 @@ for lam in args.lams:
     print(f'PRIOR lam {lam:g}: top-1 changed in {np.mean(T[:, 0] != base[:, 0]):.3f}, top-10 set changed in '
           f'{np.mean([set(a) != set(b) for a, b in zip(T.tolist(), base.tolist())]):.3f} of the queries')
     write(f'{args.out_prefix}_lam{lam:g}.csv', T)
+share = len(test) / 20000.0                      # guessed design: 20 + 20 answers per category = 20,000, the test file has a few less
+pi_design = np.where(is_tr, np.minimum(20.0 / np.maximum(n_c, 1.0), 1.0), 1.0 / 3.0) * share
+pi_flat = np.full(len(cat), len(test) / len(cat))
+for kind, pis, Ts in (('match', pi_design, args.match_T), ('compete', pi_flat, args.compete_T)):
+    for T_ in Ts:
+        adj, info = match_adjust(C, S, pis, T_, args.match_cap)
+        T = top10(S + adj)
+        describe(f'{kind} T {T_:g}', T)
+        print(f'PRIOR {kind} T {T_:g}: {info} | score change: mean |x| {np.abs(adj - adj.mean(1, keepdims=True)).mean():.3f} | top-1 changed in '
+              f'{np.mean(T[:, 0] != base[:, 0]):.3f}, top-10 set changed in {np.mean([set(a) != set(b) for a, b in zip(T.tolist(), base.tolist())]):.3f} '
+              f'of the queries, {np.mean([len(set(a) & set(b)) for a, b in zip(T.tolist(), base.tolist())]):.2f} of 10 shared')
+        write(f'{args.out_prefix}_{kind}_T{T_:g}.csv', T)
 print('PRIOR DONE')
