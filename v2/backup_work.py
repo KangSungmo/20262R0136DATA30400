@@ -9,7 +9,8 @@ is listed with its reason in the plan report:
               Its small tensors (heads, norms, biases <= 2M numbers) and non-tensor fields (step, args) are
               still extracted into small_files as <path>.parts.pt.
   soup        weight-average CE (ce_soup.py), re-made in ~1 min CPU from epoch_02 + ce_r1 (+ ce_r2); parts kept
-  dup         hard link of a file that is already kept (e.g. backup_w/, release/)
+  dup         hard link or identical copy (same sha256, >= 50MB) of a file that is already kept
+  pattern     *_smoke/* (16-query smoke tests), hf/* (download cache of public models), and EXCLUDE env globs
   env/cache   python environments, caches, .git, __pycache__, checkpoints of notebooks (reinstallable)
   own         this script's own temp folder
 Files < SMALL_MB go into one small_files.tar.gz, larger ones are uploaded one by one, split into parts of
@@ -20,10 +21,10 @@ Files < SMALL_MB go into one small_files.tar.gz, larger ones are uploaded one by
   GH_TOKEN=... python backup_work.py verify  # compare release assets with the manifest
   GH_TOKEN=... python backup_work.py restore --dest DIR   # on another machine: download, join parts, sha256-check
 Env: ROOT (default ~/SageMaker), TAG (default work-backup), REPO, SMALL_MB (64), CHUNK_MB (1900),
-     INCLUDE_SOUP=1 / INCLUDE_RESUME=1 to keep those too.
+     INCLUDE_SOUP=1 / INCLUDE_RESUME=1 to keep those too, EXCLUDE='repo_x/* other/*' to leave out more.
 The release must exist (create a DRAFT on GitHub, do not publish: the course data must not become public).
 """
-import hashlib, http.client, json, os, socket, ssl, subprocess, sys, tarfile, time, urllib.parse
+import fnmatch, hashlib, http.client, json, os, socket, ssl, subprocess, sys, tarfile, time, urllib.parse
 
 ROOT = os.path.abspath(os.path.expanduser(os.environ.get('ROOT', '~/SageMaker')))
 TAG = os.environ.get('TAG', 'work-backup')
@@ -38,6 +39,12 @@ LOGDIR = os.path.join(ROOT, 'logs')
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKIP_DIRS = {'.git', '__pycache__', '.ipynb_checkpoints', 'lost+found', 'site-packages', '.cache', 'node_modules',
              '.virtual_documents', '.sparkmagic'}
+V1_BUILTIN = {'6e5e9cbb400323f30037066097b6717de92b6ab066482123e628218d23cf8af4': 'be_rr01_model.tar',
+              'b6dbd0e5a80c199c06531abe0fda8b2d1a3ab94ca976ec1c71c85574d9bf76ac': 'be_rr01_doc_emb.npz',
+              '1f6b701ef13ff8353558c898639a93a26b45f598052cc702b3a2c169a51d6d7a': 'ce_epoch02.pt'}
+# left out by path (fnmatch on the path relative to ROOT); EXCLUDE adds more, separated by spaces
+EXCLUDE_DEFAULT = {'*_smoke/*': '16-query smoke test of ce_retrain (not a result)',
+                   'hf/*': 'Hugging Face download cache of public models (roberta-base, bert-base-uncased): re-download'}
 V1_SOURCES = {'cross_epoch02_weights.pt', 'ce_epoch02.pt', 'be_rr01_model.tar', 'be_rr01_doc_emb.npz', 'ce_r2.pt'}
 SHOW = min(SMALL, 20 * 2**20)          # report lists kept files of this size one by one
 SECONDARY = ('backup_w', 'release')          # if a hard link lives here and elsewhere, keep the other path
@@ -131,8 +138,10 @@ def plan():
                 blob_by_size.setdefault(os.path.getsize(full), set()).add(blob)
             except OSError:
                 pass
-    v1 = {}
+    v1 = dict(V1_BUILTIN)            # the acct2 checkout may lack v2/params/, so the sums are also built in
     sums = os.environ.get('V1_SUMS', os.path.join(HERE, 'params', 'RELEASE_v1.0_SHA256SUMS'))
+    if os.environ.get('V1_SUMS'):
+        v1 = {}
     if os.path.exists(sums):
         for line in open(sums):
             s, n = line.split(); v1[s] = n
@@ -173,6 +182,31 @@ def plan():
                 e['skip'] = 'dup'; e['why'] = 'hard link of ' + os.path.relpath(paths[0], ROOT)
             entries.append(e)
 
+    pats = dict(EXCLUDE_DEFAULT)
+    for p in os.environ.get('EXCLUDE', '').split():
+        pats[p] = 'EXCLUDE env'
+    for e in entries:
+        if 'skip' in e:
+            continue
+        hit = next((p for p in pats if fnmatch.fnmatch(e['path'], p)), None)
+        if hit:
+            e['skip'] = 'pattern'; e['why'] = f'{hit}: {pats[hit]}'
+    # identical copies of big files (same size, same sha256): keep one, prefer a path outside backup_w/ release/
+    by_size = {}
+    for e in entries:
+        if 'skip' not in e and e['size'] >= 50 * 2**20:
+            by_size.setdefault(e['size'], []).append(e)
+    for grp in by_size.values():
+        if len(grp) < 2:
+            continue
+        by_sha = {}
+        for e in grp:
+            e['sha256'] = sha256(os.path.join(ROOT, e['path'])); by_sha.setdefault(e['sha256'], []).append(e)
+        for same in by_sha.values():
+            same.sort(key=lambda e: (any(e['path'].startswith(s + '/') for s in SECONDARY), e['path']))
+            for e in same[1:]:
+                e['skip'] = 'dup'; e['why'] = 'identical copy of ' + same[0]['path']
+
     for e in entries:
         if 'skip' in e:
             continue
@@ -186,7 +220,7 @@ def plan():
             e['skip'] = 'in_git'; e['why'] = 'same content as a tracked file'
             continue
         if v1 and (base in V1_SOURCES or e['path'].startswith('release/')):
-            s = sha256(full)
+            s = e.get('sha256') or sha256(full)
             if s in v1:
                 e['skip'] = 'on_v1.0'; e['why'] = 'sha256 = v1.0 asset ' + v1[s]; e['sha256'] = s
                 continue
@@ -245,16 +279,16 @@ def plan():
     for k, (c, s) in sorted(fold.items()):
         L.append(f'  {c:5d} files {hsize(s):>7}  {k}/')
     L.append('== NOT backed up ==')
-    for reason in ('on_v1.0', 'resume', 'soup', 'dup', 'in_git'):
+    for reason in ('on_v1.0', 'resume', 'soup', 'pattern', 'dup', 'in_git'):
         sel = [e for e in entries if e.get('skip') == reason]
         if not sel:
             continue
         L.append(f'  [{reason}] {len(sel)} files {hsize(sum(e["size"] for e in sel))}')
-        for e in sorted(sel, key=lambda e: -e['size'])[: (40 if reason != 'in_git' else 8)]:
+        for e in sorted(sel, key=lambda e: -e['size'])[: (8 if reason in ('in_git', 'pattern') else 40)]:
             L.append(f'     {hsize(e["size"]):>7}  {e["path"]}  ({e["why"]})'
                      + (f'  pt={json.dumps(e["pt"])}' if 'pt' in e else ''))
-        if reason == 'in_git' and len(sel) > 8:
-            L.append(f'     ... {len(sel) - 8} more tracked files')
+        if reason in ('in_git', 'pattern') and len(sel) > 8:
+            L.append(f'     ... {len(sel) - 8} more')
     for full, why, s in skipped_dirs:
         L.append(f'  [{why}] {hsize(s):>7}  {os.path.relpath(full, ROOT)}/')
     for l in links:
