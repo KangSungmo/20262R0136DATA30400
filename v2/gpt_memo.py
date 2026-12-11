@@ -27,7 +27,7 @@ from common import load_all, load_split, clean, doc_text, doc_text_dense, query_
 p = argparse.ArgumentParser()
 p.add_argument('--mode', required=True, choices=['plan', 'dry', 'call', 'eval', 'coverage'])
 p.add_argument('--style', default='full', choices=['full', 'compact'], help='full: note of up to 30 words, requests of 40/80/120 '
-               'products. compact: keyword note of up to 12 words, requests of 215/120/160 products (215 x 215 final calls = the whole test top-30: does a '
+               'products. compact: keyword note of up to 15 words (names, facts, where used, difference), requests of 215/120/160 products (215 x 215 final calls = the whole test top-30: does a '
                'request of 215 come back complete? can a final run afford '
                'far more products per call?). Each style has its own folder and logs; both use the same queries and products')
 p.add_argument('--test_dump', default='', help='coverage mode: era_rerank.py --dump of the TEST ranking')
@@ -100,10 +100,11 @@ Purpose: customers later describe a product in their own words, which often diff
 For EVERY product write exactly ONE line in this form:
 <id> | <keywords>
 
-At most 12 words, separated by semicolons, no sentences. In this order, skipping what you cannot say with certainty:
-1. other everyday names, abbreviations or Spanish words for this item that are NOT in the title; what a brand abbreviation stands for;
-2. one or two facts worked out from the text: a count, the size class, the power source, a place or occasion of use;
-3. the one attribute that separates it from the similar products next to it.
+At most 15 words, separated by semicolons, no sentences. Four kinds of content, in this order, skipping a kind when you cannot say it with certainty:
+1. NAMES - other everyday names, abbreviations or Spanish words for this item that are NOT in the title; what a brand abbreviation stands for;
+2. FACTS - one or two facts worked out from the text: a count, the size class, the power source, whether it is assembled, hung or installed;
+3. WHERE - the specific place, event or occasion where it is used, when that follows from the text but is not written there (camper or RV, dorm room, wedding proposal, renaissance fair, nursery);
+4. DIFFERENT - the one attribute that separates it from the similar products next to it.
 
 Rules
 - Only what follows from the metadata or from general knowledge of the brand or product type. Never invent measurements, materials or features.
@@ -118,9 +119,9 @@ id: X01 | title: Light Up Letters MARRY ME Sign, Warm White LED Marquee | store:
 id: X02 | title: LED Neon Sign Will You Marry Me, USB Powered, Pink | store: GlowParty | features: One piece acrylic back board 16 x 10 in. USB cable with switch. Hanging chain.
 id: X03 | title: Medieval Goblets, Set of 12, Plastic Jewel Chalice | store: OTC | features: 6 oz. Assorted colors. Hand wash.
 output:
-X01 | marquee letters; 7 letters, 14 AA batteries; proposal; separate letters
-X02 | neon wall light; USB plug, hangs; proposal; one pink board
-X03 | chalice, copas; Oriental Trading; ren fest, costume party; 12 plastic cups
+X01 | marquee letters; 7 letters, 14 AA batteries; wedding proposal, engagement party; separate letters
+X02 | neon wall light; one piece, USB plug, hangs; wedding proposal; one pink board
+X03 | chalice, copas, Oriental Trading; 12 small cups; ren fest, costume party; plastic party props
 END 3"""
 
 
