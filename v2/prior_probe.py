@@ -15,7 +15,12 @@ from common import load_all
 p = argparse.ArgumentParser()
 p.add_argument('--dump', required=True)
 p.add_argument('--out_prefix', required=True)
-p.add_argument('--lams', type=float, nargs='+', default=[0.5, 1.0])
+p.add_argument('--lams', type=float, nargs='*', default=[0.5, 1.0])
+p.add_argument('--full_lams', type=float, nargs='*', default=[], help='files <prefix>_full_lam<x>.csv: every TRAIN candidate gets '
+               'lam * log(60 / n_c) (+1.10 lam for 20-categories, +0.54 lam for 35, -1.15 lam for 190): the prior of the guessed design '
+               '(every category has 20 test answers among its n_c train products and 20 among its ~60 other products)')
+p.add_argument('--split_base', default='', help='submission csv: write <prefix>_split_train<size>.csv copies in which only the train '
+               'products of <size>-categories are kept (all other slots get fillers) -> Kaggle score = hits on answers of that kind')
 args = p.parse_args()
 cat, train, test = load_all()
 ids = [c['item_id'] for c in cat]; item_index = {x: i for i, x in enumerate(ids)}
@@ -51,18 +56,41 @@ def describe(name, T):
         print(f'PRIOR {name}:   ' + l)
 
 
-base = top10(S)
-describe('base ranking', base)
-for lam in args.lams:
-    T = top10(S + lam * delta)
-    describe(f'lam {lam:g}', T)
-    print(f'PRIOR lam {lam:g}: top-1 changed in {np.mean(T[:, 0] != base[:, 0]):.3f}, top-10 set changed in '
-          f'{np.mean([set(a) != set(b) for a, b in zip(T.tolist(), base.tolist())]):.3f} of the queries')
-    out = f'{args.out_prefix}_lam{lam:g}.csv'
+def write(out, T):
     with open(out, 'w', newline='') as f:
         w = csv.writer(f); w.writerow(['query_id'] + [f'item_id_{k}' for k in range(1, 11)])
         for q, r in zip(test, T):
             assert len(set(r.tolist())) == 10
             w.writerow([q['query_id']] + [ids[k] for k in r])
     print('PRIOR wrote', out)
+
+
+base = top10(S)
+describe('base ranking', base)
+if args.split_base:
+    rows = list(csv.reader(open(args.split_base)))[1:]
+    B = np.array([[item_index[x] for x in r[1:11]] for r in rows])
+    assert len(B) == len(test)
+    fill = np.argsort(np.bincount(np.concatenate([C.ravel(), B.ravel()]), minlength=len(cat)), kind='stable')[:30]   # least used products
+    for size in sorted(set(n_c[is_tr].astype(int).tolist())):
+        keep = is_tr[B] & (n_c[B] == size)
+        T = B.copy()
+        for r in range(len(T)):
+            f_ = [x for x in fill.tolist() if x not in T[r][keep[r]]]
+            T[r, ~keep[r]] = f_[:int((~keep[r]).sum())]
+        print(f'PRIOR split: train products of {size}-categories hold {keep.mean():.3f} of the top-10 slots of {args.split_base}')
+        write(f'{args.out_prefix}_split_train{size}.csv', T)
+full_delta = np.where(is_tr[C], np.log(60.0 / np.maximum(n_c[C], 1.0)), 0.0)
+for lam in args.full_lams:
+    T = top10(S + lam * full_delta)
+    describe(f'full lam {lam:g}', T)
+    print(f'PRIOR full lam {lam:g}: top-1 changed in {np.mean(T[:, 0] != base[:, 0]):.3f}, top-10 set changed in '
+          f'{np.mean([set(a) != set(b) for a, b in zip(T.tolist(), base.tolist())]):.3f} of the queries')
+    write(f'{args.out_prefix}_full_lam{lam:g}.csv', T)
+for lam in args.lams:
+    T = top10(S + lam * delta)
+    describe(f'lam {lam:g}', T)
+    print(f'PRIOR lam {lam:g}: top-1 changed in {np.mean(T[:, 0] != base[:, 0]):.3f}, top-10 set changed in '
+          f'{np.mean([set(a) != set(b) for a, b in zip(T.tolist(), base.tolist())]):.3f} of the queries')
+    write(f'{args.out_prefix}_lam{lam:g}.csv', T)
 print('PRIOR DONE')
