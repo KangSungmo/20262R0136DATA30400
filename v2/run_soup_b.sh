@@ -10,13 +10,14 @@ cd "$(dirname "$0")"
 O=${OUT_DIR:-../v2_outputs}; D=$O/cutab
 DENSE_FULL=${DENSE_FULL:-$O/dense_full.npz}
 SOUP=${SOUP:-$D/test_cross_cut_soup.npz}
+PYC=${PY_CPU:-python}        # same python as run_cutab.sh used (PY_CPU=... if it was given one)
 ls -l $SOUP $D/test_cross_cut.npz $DENSE_FULL $O/fuse_params_final.json $O/rev_topk.npz fuse_cutab.py era_cutab.py $O/submission_cutab_B_r0.2.csv
 make() {  # $1 = name, $2 = CE score file
   [ -f $O/submission_$1.csv ] && { echo "have submission_$1.csv"; return; }
-  python fuse_cutab.py --mode test --dense $DENSE_FULL --cross $2 --params $O/fuse_params_final.json --known 1 --w_rev 0.2 \
+  $PYC fuse_cutab.py --mode test --dense $DENSE_FULL --cross $2 --params $O/fuse_params_final.json --known 1 --w_rev 0.2 \
     --w_rev_dense 0.0 --w_time 0 --w_near 0 --out $D/noera_$1.csv --save_union $D/union_$1.npz > $D/fuse_$1.log 2>&1 || { tail -30 $D/fuse_$1.log; exit 1; }
   grep -E "known-review|cross coverage" $D/fuse_$1.log || true
-  python era_cutab.py --union $D/union_$1.npz --mode test --known 1 --known_feat median --lam 1.0 --lam_known 1.0 --era_cal 1 \
+  $PYC era_cutab.py --union $D/union_$1.npz --mode test --known 1 --known_feat median --lam 1.0 --lam_known 1.0 --era_cal 1 \
     --era_out $D/era_$1 --out $D/tmp_$1.csv > $D/era_$1.log 2>&1 || { tail -30 $D/era_$1.log; exit 1; }
   mv $D/tmp_$1.csv $O/submission_$1.csv; rm -f $D/union_$1.npz
 }
@@ -27,7 +28,7 @@ cmp -s $O/submission_soupchk_B_e02.csv $O/submission_cutab_B_r0.2.csv && echo "S
 echo "== 2/3 the same with the soup CE $(date)"
 make soup_B_r0.2 $SOUP
 echo "== 3/3 how much changed (no labels) $(date)"
-python - "$O" <<'PY'
+$PYC - "$O" <<'PY'
 import csv, sys
 from common import load_all
 cat, train, test = load_all(); seen = {q['item_id'] for q in train}; O = sys.argv[1]
