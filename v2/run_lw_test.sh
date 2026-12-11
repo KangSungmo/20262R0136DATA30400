@@ -22,7 +22,8 @@ SC=$O/${TAG}_test_scores$SUF.npz
 ERA=${ERA:-era_cal.py}
 U=${UNION:-$O/union_test_seen_r0.2.npz}
 BASE=${BASE:-$O/submission_seen_r0.2_d0.0_era.csv}
-ls -l $U $O/lw_$TAG/weights.pt $ERA listwise_rerank.py lw_combine.py
+ls -l $U $ERA listwise_rerank.py lw_combine.py
+[ -f $SC ] || ls -l $O/lw_$TAG/weights.pt      # weights are needed only when the scores are not there yet (they may come from another machine)
 grep -q score_dump listwise_rerank.py || { echo "listwise_rerank.py has no --score_dump: fetch it from branch claude/project-thread-bpwns6"; exit 1; }
 echo "== 1/3 dump of the test ranking (CPU) $(date)"
 [ -f $DUMP ] || python $ERA --union $U --mode test $ERA_ARGS \
