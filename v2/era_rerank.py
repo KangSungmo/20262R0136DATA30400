@@ -43,6 +43,8 @@ p.add_argument('--queries', default='', help='test mode: query json to use inste
 p.add_argument('--doc_emb', default='', help='dense npz with doc_emb: adds a second era model (ridge on product '
                'embeddings) and blends it with the TF-IDF one on out-of-fold predictions')
 p.add_argument('--era_out', default=os.path.join(OUT_DIR, 'era_pred'))
+p.add_argument('--dump', default='', help='write the per-candidate scores of the top-K (cands, Z, era terms, final score) '
+               'to this npz; used by listwise_rerank.py')
 args = p.parse_args()
 
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -182,6 +184,14 @@ print(f'top-{K} candidates that are train products: {kn.mean():.3f}')
 
 def top10(S):
     return np.take_along_axis(Ck, np.argsort(-S, 1)[:, :10], 1)
+
+
+if args.dump:
+    L_use = L_mix if args.known else L_pred
+    np.savez(args.dump, split=U['split'], qidx=qidx, cands=Ck, Z=Z.astype(np.float32), L_pred=L_pred.astype(np.float32),
+             L_mix=L_mix.astype(np.float32), known=kn, score=(Z + args.lam * L_use).astype(np.float32),
+             gold=(U['gold'] if 'gold' in U.files else np.full(len(Ck), -1)))
+    print('wrote', args.dump, Ck.shape, 'score = Z + %.2f * era' % args.lam)
 
 
 if args.mode == 'val':
