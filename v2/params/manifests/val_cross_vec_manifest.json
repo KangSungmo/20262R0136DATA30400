@@ -1,0 +1,22 @@
+{
+ "args": {
+  "cands": "../v2_outputs/val_cross.npz",
+  "ckpt": "../v2_outputs/cross_epoch02_weights.pt",
+  "topn": 50,
+  "bs": 32,
+  "max_len": 1024,
+  "backbone": "answerdotai/ModernBERT-base",
+  "out": "../v2_outputs/val_cross_vec.npz",
+  "shard": "",
+  "reuse": "",
+  "save_vec": 1
+ },
+ "seed": 42,
+ "python": "3.10.20",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.10.0+cu128",
+ "transformers": "5.20.2",
+ "numpy": "2.2.6",
+ "bm25s": "0.3.17",
+ "n_pairs": 100000
+}

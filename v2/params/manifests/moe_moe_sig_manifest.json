@@ -1,0 +1,40 @@
+{
+ "args": {
+  "train": "../v2_outputs/train_cross_top50.npz",
+  "val": "../v2_outputs/val_cross_vec.npz",
+  "gate": "/home/ec2-user/SageMaker/20262R0136DATA30400/v2_outputs/moe_gate.npz",
+  "ckpt": "../v2_outputs/cross_epoch02_weights.pt",
+  "exps": [
+   "E1",
+   "E2",
+   "E3",
+   "E4"
+  ],
+  "epochs": 6,
+  "bs": 128,
+  "lr": 0.001,
+  "lr_head": 0.0001,
+  "hidden": 256,
+  "depth": 1,
+  "dropout": 0.0,
+  "loss": "sigmoid",
+  "temp": 1.0,
+  "margin": 1.0,
+  "aux": 0.1,
+  "tag": "moe_sig"
+ },
+ "seed": 42,
+ "python": "3.10.20",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.10.0+cu128",
+ "transformers": "5.20.2",
+ "numpy": "2.2.6",
+ "bm25s": "0.3.17",
+ "groups": [
+  "Kitchen & Dining",
+  "Home D\u00e9cor Products",
+  "Furniture",
+  "Bath",
+  "else"
+ ]
+}

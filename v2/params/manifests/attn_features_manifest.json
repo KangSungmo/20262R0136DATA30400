@@ -1,0 +1,25 @@
+{
+ "args": {
+  "model_dir": "../v2_outputs/dense_val_rr01_model",
+  "union": [
+   "../v2_outputs/union_train.npz"
+  ],
+  "out_dir": "../v2_outputs/attn_feats",
+  "dim": 128,
+  "qlen": 512,
+  "dlen": 256,
+  "bs": 64,
+  "pca_docs": 4000,
+  "pca_queries": 1000,
+  "l2": 1,
+  "limit_docs": 0
+ },
+ "seed": 42,
+ "python": "3.10.20",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.10.0+cu128",
+ "transformers": "5.20.2",
+ "numpy": "2.2.6",
+ "bm25s": "0.3.17",
+ "pca_explained": 0.7113431010604898
+}
