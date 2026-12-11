@@ -21,8 +21,9 @@ if [ -f $O/submission_final_era_known_l10.csv ]; then
   cmp -s $O/submission_final_era_known_l10.csv $O/submission_seen_base_era.csv && echo "SEEN_REPRO OK: identical to submission_final_era_known_l10.csv" \
     || echo "SEEN_REPRO DIFF: $(diff $O/submission_final_era_known_l10.csv $O/submission_seen_base_era.csv | grep -c '^<') lines differ"
 fi
-for cfg in "0.5 0.0" "0.5 0.3" "1.0 0.5"; do
-  set -- $cfg; tag=r$1_d$2
+# CFGS="0.2,0.0 0.1,0.0" picks other (w_rev,w_rev_dense) pairs
+for cfg in ${CFGS:-0.5,0.0 0.5,0.3 1.0,0.5}; do
+  set -- ${cfg//,/ }; tag=r$1_d$2
   echo "== w_rev $1, w_rev_dense $2 $(date)"
   python $FUSE --mode test --dense "$DENSE_FULL" --cross $O/test_cross.npz --params $O/fuse_params_final.json \
     --known 1 --w_rev $1 --w_rev_dense $2 --w_time 0 --w_near 0 \
