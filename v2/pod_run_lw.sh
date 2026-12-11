@@ -33,10 +33,17 @@ if [ "${FAST:-1}" = 1 ] && [ "${MEM:-0}" -ge 70000 ]; then
   export LW_ARGS="${LW_ARGS:-} --no_grad_ckpt --micro 4 --accum 1 --max_cells 80 --eval_bs 16"
 fi
 echo "extra listwise args: ${LW_ARGS:-none}"
-for run in ${RUNS:-lw2:20}; do
-  TAG=${run%%:*}; KM=${run#*:}
-  echo; echo "######## run $TAG (lists of $KM) $(date)"
-  TAG=$TAG K_MIX=$KM bash run_lw2.sh || fail "run_lw2.sh for $TAG"
+# RUNSPEC = runs separated by ';', each  TAG|K_MIX|INIT|LR|HEAD_LR|STOP_PATIENCE|extra listwise args  (empty field = default)
+#   e.g. RUNSPEC="lwx|20|||1e-4|0|--cross_layers 2;lwr|20||||0|--loss_prior_w 1"
+# RUNS (older form) = space-separated TAG:K_MIX
+SPEC=${RUNSPEC:-$(for r in ${RUNS:-lw2:20}; do printf '%s|%s|||||;' "${r%%:*}" "${r#*:}"; done)}
+IFS=';' read -ra RUNLIST <<< "$SPEC"
+for run in "${RUNLIST[@]}"; do
+  [ -n "${run// /}" ] || continue
+  IFS='|' read -r TAG KM RINIT RLR RHLR RSP REXTRA <<< "$run"
+  echo; echo "######## run $TAG (lists of ${KM:-20}; init ${RINIT:-lw1}; lr ${RLR:-default}/${RHLR:-default}; stop patience ${RSP:-2}; args ${REXTRA:-none}) $(date)"
+  env TAG=$TAG K_MIX=${KM:-20} ${RINIT:+INIT=$RINIT} ${RLR:+LR=$RLR} ${RHLR:+HEAD_LR=$RHLR} ${RSP:+STOP_PATIENCE=$RSP} \
+      LW_ARGS="${LW_ARGS:-} ${REXTRA:-}" bash run_lw2.sh || fail "run_lw2.sh for $TAG"
   [ -f $O/lw_$TAG/weights.pt ] || fail "no $O/lw_$TAG/weights.pt after the run"
   F="$O/lw_$TAG/weights.pt $O/lw_$TAG/train.log $O/lw_${TAG}_manifest.json $(ls $O/lw_$TAG/track.json $O/lw_$TAG/val_scores_k*.npz 2>/dev/null)"
   python pod_io.py push $F || fail "push of $TAG"

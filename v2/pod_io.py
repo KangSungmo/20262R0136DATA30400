@@ -114,7 +114,10 @@ def assets(rel):
 
 def label_sha(a):
     lab = a.get('label') or ''
-    return lab.split('sha256=', 1)[1].strip() if 'sha256=' in lab else ''
+    if 'sha256=' in lab:
+        return lab.split('sha256=', 1)[1].strip()
+    d = a.get('digest') or ''                     # assets uploaded elsewhere (v1.0, work-backup): GitHub's own sha256
+    return d.split(':', 1)[1] if d.startswith('sha256:') else ''
 
 
 def push(paths):
@@ -172,6 +175,8 @@ def pull(names):
         if not a:
             die(f'{r} is not in release {TAG} (python3 pod_io.py list shows what is)')
         want = label_sha(a)
+        if not want:
+            die(f'{r}: the release has no sha256 for this asset, refusing to use it unchecked')
         dst = os.path.join(OUT, r)
         if os.path.isfile(dst) and os.path.getsize(dst) == a['size'] and sha256(dst) == want:
             say(f'  {r}: already here, sha256 OK'); continue

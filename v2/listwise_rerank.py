@@ -59,6 +59,8 @@ p.add_argument('--cross_layers', type=int, default=0, help='CROSS-CANDIDATE HEAD
 p.add_argument('--loss_prior_w', type=float, default=0.0, help='RESIDUAL LOSS: 0 = off (listwise alone picks the gold). >0: the '
                'softmax is taken over listwise + w * z(CE score of the candidate in the training list), so lists the CE already gets '
                'right give little gradient and the model learns what the CE misses. A gold outside the CE top-50 gets the 50th score')
+p.add_argument('--zero_head', type=int, default=-1, help='1 = the scoring layer starts at zero (scores start at 0, so with '
+               '--loss_prior_w the start is exactly the CE prior); -1 = on when --loss_prior_w > 0 and the run starts from step 0')
 p.add_argument('--loss_r10_w', type=float, default=0.0, help='R@10 TERM: 0 = off. >0 adds w * -log sigmoid((gold - 10th best negative) / '
                '--loss_r10_tau) on the same scores, strongest when the gold sits near rank 10')
 p.add_argument('--loss_r10_tau', type=float, default=1.0)
@@ -390,6 +392,9 @@ if args.eval_only:
     sys.exit(0)
 
 # ---------------- training ----------------
+if (args.zero_head == 1 or (args.zero_head == -1 and args.loss_prior_w > 0)) and not SCORE and not args.eval_only:
+    nn.init.zeros_(model.ranking_head.weight); nn.init.zeros_(model.ranking_head.bias)
+    say('LW scoring layer set to zero: at step 0 the listwise score is 0 for every candidate (residual start)')
 HEADS = ('ranking_head', 'cross')                                            # new or small parts: --head_lr
 head = [p_ for n_, p_ in model.named_parameters() if n_.startswith(HEADS)]
 body = [p_ for n_, p_ in model.named_parameters() if not n_.startswith(HEADS)]
