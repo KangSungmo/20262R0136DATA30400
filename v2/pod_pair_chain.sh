@@ -45,9 +45,9 @@ pkill -f sync_loop.sh; sleep 2
 while pgrep -f "python pod_sync.py" > /dev/null; do sleep 5; done
 cp $W/logs/pair_chain.log $W/logs/pair_chain_final.log
 python pod_sync.py > $W/logs/pair_sync_final.log 2>&1; tail -1 $W/logs/pair_sync_final.log
-python $W/check_sync.py > $W/logs/pair_check.log 2>&1; CRC=$?; tail -5 $W/logs/pair_check.log
+python $W/check_sync.py > $W/logs/pair_check.log 2>&1; CRC=$?; grep "synced OK\|MISSING\|above 2GB" $W/logs/pair_check.log
 if [ $RC != 0 ]; then echo "failed run: waiting 60 min before the pod is removed (touch $W/NO_TERMINATE to keep it)"; sleep 3600; fi
-if [ $CRC = 0 ] && grep -q "^CHECK_SYNC OK" $W/logs/pair_check.log && [ ! -f $W/NO_TERMINATE ]; then
+if [ $CRC = 0 ] && grep -q "^MISSING/size mismatch: 0$" $W/logs/pair_check.log && grep -q "^above 2GB: 0$" $W/logs/pair_check.log && [ ! -f $W/NO_TERMINATE ]; then
   echo "PAIR_WRAPUP OK: backup verified, removing the pod $(date)"; sleep 5
   shred -u $W/.gh_token
   runpodctl remove pod "$RUNPOD_POD_ID"
