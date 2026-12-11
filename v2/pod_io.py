@@ -123,6 +123,11 @@ def label_sha(a):
 
 
 def push(paths):
+    # one push at a time on this machine (pod_sync.py and the run scripts push concurrently; a replaced asset
+    # could otherwise be deleted twice -> HTTP 404, which stopped a run queue once)
+    import fcntl
+    lock = open(os.path.join(os.environ.get('TMPDIR', '/tmp'), 'pod_io_push.lock'), 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
     rel = release(create=True)
     have = assets(rel)
     for p in paths:
@@ -139,7 +144,7 @@ def push(paths):
         if old and old['size'] == size and label_sha(old) == s:
             say(f'  {r}: already there, same sha256 ({hsize(size)})'); continue
         if old:
-            gh('DELETE', f'{API}/repos/{REPO}/releases/assets/{old["id"]}')
+            gh('DELETE', f'{API}/repos/{REPO}/releases/assets/{old["id"]}', ok=(204, 404))
         say(f'  {r}: uploading {hsize(size)} sha256 {s[:12]}...')
         q = urllib.parse.urlencode({'name': name, 'label': f'sha256={s}'})
         with open(p, 'rb') as f:
