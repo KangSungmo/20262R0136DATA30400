@@ -116,6 +116,9 @@ if args.mode in ('call', 'dry'):
     key = os.environ.get('OPENAI_API_KEY', '')
     if args.mode == 'call' and not args.mock:
         assert key, 'set OPENAI_API_KEY in the environment (do not put it on the command line or in a file in the repo)'
+        # a mistyped key would burn a call: check its shape before anything is sent
+        assert key.startswith('sk-') and len(key) >= 40 and ' ' not in key and '\n' not in key, \
+            'OPENAI_API_KEY does not look like an OpenAI key (sk-..., no spaces): nothing was sent'
     for b, batch in enumerate(batches):
         if b >= left:
             print('GPT_PILOT stop: --max_calls reached'); break
@@ -140,16 +143,22 @@ if args.mode in ('call', 'dry'):
                                          'c': int(r_.integers(1, 4)), 'n': 'mock note, second phrase'} for i in batch[:len(batch) - 3]]})
             usage = {}
         else:
-            req = urllib.request.Request('https://api.openai.com/v1/chat/completions', data=json.dumps(body).encode(),
+            req = urllib.request.Request(os.environ.get('OPENAI_BASE', 'https://api.openai.com') + '/v1/chat/completions',
+                                         data=json.dumps(body).encode(),
                                          headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
             try:
-                with urllib.request.urlopen(req, timeout=600) as resp:
+                with urllib.request.urlopen(req, timeout=900) as resp:
                     R = json.loads(resp.read())
-            except urllib.error.HTTPError as e:
-                msg = e.read().decode(errors='replace')[:500]
+                assert R.get('choices'), 'response without choices: ' + json.dumps(R)[:300]
+            except Exception as e:   # HTTP error, network error, timeout, broken response: log it, stop, never retry by itself
+                msg = (f'HTTP {e.code}: ' + e.read().decode(errors='replace')[:500]) if isinstance(e, urllib.error.HTTPError) \
+                    else f'{type(e).__name__}: {e}'
                 with open(F_OUT, 'a') as f:
-                    f.write(json.dumps({'call': call_no, 'raw_output': '', 'error': f'HTTP {e.code}: {msg}'}) + '\n')
-                print(f'GPT_PILOT call #{call_no} FAILED: HTTP {e.code} {msg}\nstopping (no automatic retry; rerun to continue with the next batch)')
+                    f.write(json.dumps({'call': call_no, 'raw_output': '', 'error': msg}) + '\n')
+                print(f'GPT_PILOT call #{call_no} FAILED: {msg}')
+                print(f'GPT_PILOT stopped. This request is counted as a call ({args.prev_calls + len(done) + b + 1}/{args.budget} used). '
+                      'Nothing is retried automatically. Its products are skipped if you run --mode call again; '
+                      'the remaining batches would then be sent.')
                 sys.exit(1)
             raw = R['choices'][0]['message']['content'] or ''
             usage = R.get('usage', {})
@@ -157,6 +166,8 @@ if args.mode in ('call', 'dry'):
         with open(F_OUT, 'a') as f:
             f.write(json.dumps({'call': call_no, 'raw_output': raw, 'usage': usage}, ensure_ascii=False) + '\n')
         got = parse(raw)
+        if usage.get('finish_reason') == 'length':
+            print(f'GPT_PILOT call #{call_no} WARNING: the answer was cut at the output limit; the parsed part is kept')
         print(f'GPT_PILOT call #{call_no}: {len(batch)} products sent, {len(set(got) & set(batch))} parsed, '
               f'{time.time() - t0:.0f}s, usage {usage}')
     n_att = len(read_jsonl(F_ATT))
