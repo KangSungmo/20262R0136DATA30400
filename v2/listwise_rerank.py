@@ -22,6 +22,12 @@ p.add_argument('--init', default=os.path.join(OUT_DIR, 'cross_epoch02_weights.pt
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
 p.add_argument('--tag', default='lw1')
 p.add_argument('--k', type=int, default=20, help='candidates per training list (gold included)')
+p.add_argument('--k_mix', default='', help="comma list of training list sizes used in turn, one size per AdamW step "
+               "(e.g. '20,30'); empty = --k only. A list of K candidates samples its negatives from the CE top-max(POOL, 1.5K)")
+p.add_argument('--max_cells', type=int, default=40, help='most candidates per forward: a step with K=30 lists runs one query per '
+               'forward (memory about the same as two K=20 queries)')
+p.add_argument('--seed', type=int, default=42, help='order of the training queries and sampling of negatives (use another value '
+               'for a continuation run so that it does not repeat the first epoch)')
 p.add_argument('--pool', type=int, default=30, help='training negatives are sampled from the CE top-POOL non-gold candidates')
 p.add_argument('--rev_len', type=int, default=128, help='token budget of each review')
 p.add_argument('--cand_len', type=int, default=128, help='token budget of each candidate')
@@ -73,10 +79,13 @@ t_q, t_c, t_s = t_q[keep], t_c[keep], t_s[keep]
 t_gold = np.array([item_index[train[q]['item_id']] for q in t_q])
 order_ce = np.argsort(-t_s, 1)
 t_c = np.take_along_axis(t_c, order_ce, 1)                         # candidates in CE order
+KS = [int(x) for x in args.k_mix.split(',')] if args.k_mix else [args.k]
+pool_for = lambda K: max(args.pool, (3 * K) // 2)                    # K=20 -> 30 (as in the first run), K=30 -> 45
+PMAX = max(pool_for(K) for K in KS)
 neg_pool = []
 for row, g in zip(t_c, t_gold):
-    r = row[row != g][:args.pool]
-    assert len(r) >= args.k - 1
+    r = row[row != g][:PMAX]
+    assert len(r) == PMAX, f'a training list has only {len(r)} non-gold candidates, {PMAX} are needed'
     neg_pool.append(r)
 neg_pool = np.stack(neg_pool)
 gold_in = (t_c == t_gold[:, None]).any(1).mean()
@@ -85,6 +94,10 @@ V = np.load(args.score_dump if SCORE else args.val_dump)
 v_q, v_c, v_s, v_gold = V['qidx'], V['cands'], V['score'], V['gold']
 vo = np.argsort(-v_s, 1)
 v_c = np.take_along_axis(v_c, vo, 1); v_s = np.take_along_axis(v_s, vo, 1)   # final (era) order
+# class-neutral prior (same text-estimated date term for every product) and the train-product flag, when the dump has them
+HAS_NEUTRAL = all(k_ in V.files for k_ in ('Z', 'L_pred', 'known'))
+if HAS_NEUTRAL:
+    v_neu = np.take_along_axis(V['Z'] + V['L_pred'], vo, 1).astype(np.float64); v_kn = np.take_along_axis(V['known'], vo, 1).astype(bool)
 v_split = str(V['split'][0]) if SCORE else 'train'
 assert all(str(x) == v_split for x in V['split']), 'one dump = one query file'
 QS = test if v_split == 'test' else train                                    # the query file the dump rows point into
@@ -97,6 +110,8 @@ else:
 if args.limit:
     t_q, t_gold, neg_pool = t_q[:args.limit], t_gold[:args.limit], neg_pool[:args.limit]
     v_q, v_c, v_s, v_gold = v_q[:args.limit], v_c[:args.limit], v_s[:args.limit], v_gold[:args.limit]
+    if HAS_NEUTRAL:
+        v_neu, v_kn = v_neu[:args.limit], v_kn[:args.limit]
 say(f'LW lists: train queries {len(t_q)} (val rows dropped from the file: {n_val_in_train}; CE top-50 holds the gold for '
     f'{gold_in:.4f}, gold is always added) | val queries {len(v_q)}, list depth {v_c.shape[1]}')
 used = np.bincount(neg_pool.ravel(), minlength=N)
@@ -181,9 +196,10 @@ else:
     assert os.path.exists(args.init), f'--init {args.init} not found (pass --init mlm to start from the backbone)'
     model = Listwise(AutoModel.from_config(cfg, attn_implementation='sdpa'))
     state = torch.load(args.init, map_location='cpu', weights_only=False)
+    is_lw = isinstance(state.get('args'), dict) and 'rev_len' in state['args']      # weights.pt written by this script
     state = state.get('model_state_dict', state)
     model.load_state_dict({k_: v for k_, v in state.items() if not k_.startswith('aspect_heads')}, strict=True)
-    say('LW init: pointwise CE checkpoint', args.init)
+    say('LW init:', 'listwise checkpoint (continuation run)' if is_lw else 'pointwise CE checkpoint', args.init)
 if dev == 'cuda' and not args.no_grad_ckpt and hasattr(model.encoder, 'gradient_checkpointing_enable'):
     model.encoder.gradient_checkpointing_enable()
 model.to(dev)
@@ -251,7 +267,22 @@ def evaluate(K, label):
         ' '.join(f'{w}:{v.mean():.4f}' for w, v in res.items()) +
         f' | CV2 {cv.mean():.4f} ({cv.mean() - h0.mean():+.4f}) won {int((cv & ~h0).sum())} lost {int((h0 & ~cv).sum())}'
         f' | R@1 at best w {top1(P + bw * z):.4f}')
-    return lw, cv.mean()
+    if HAS_NEUTRAL:
+        # Val golds are never train products, so a score that merely pushes train products down looks good on val.
+        # This line uses a prior that treats all products alike and reports the train-product share of the top-10.
+        Pn, kn = v_neu[:, :K], v_kn[:, :K]
+        share = lambda S: np.take_along_axis(kn, np.argsort(-S, 1, kind='stable')[:, :10], 1).mean()
+        n0 = r10(Pn, C, v_gold); rn = {w: r10(Pn + w * z, C, v_gold) for w in (0.25, 0.5, 0.75, 1.0, 1.5)}
+        cvn = np.zeros(len(v_q), bool)
+        for f in (0, 1):
+            bwn = max(rn, key=lambda w: rn[w][fold != f].mean()); cvn[fold == f] = rn[bwn][fold == f]
+        bwn = max(rn, key=lambda w: rn[w].mean())
+        say(f'LW_EVAL_NEUTRAL {label} K={K}: neutral prior R@10 {n0.mean():.4f} (train-product share of top-10 {share(Pn):.3f}) | + w*listwise ' +
+            ' '.join(f'{w}:{v.mean():.4f}' for w, v in rn.items()) +
+            f' | CV2 {cvn.mean():.4f} ({cvn.mean() - n0.mean():+.4f}) won {int((cvn & ~n0).sum())} lost {int((n0 & ~cvn).sum())}'
+            f' | share at best w {share(Pn + bwn * z):.3f}, listwise alone {share(lw):.3f}')
+        return lw, cv.mean(), float(cvn.mean() - n0.mean())
+    return lw, cv.mean(), float('nan')
 
 
 if SCORE:
@@ -288,20 +319,21 @@ per_step = args.micro * args.accum
 total = max(1, int(len(t_q) * args.epochs) // per_step)
 warm = max(1, int(total * args.warmup))
 sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: (s + 1) / warm if s < warm else max(0.0, (total - s) / max(1, total - warm)))
-rng = np.random.default_rng(42)
+rng = np.random.default_rng(args.seed)
 n_ep = int(math.ceil(args.epochs))
 qorder = np.concatenate([rng.permutation(len(t_q)) for _ in range(n_ep)])[:total * per_step]
 step0 = 0
 last = os.path.join(OUT, 'last.pt')
 if os.path.exists(last):
     ck = torch.load(last, map_location='cpu', weights_only=False)
-    if ck.get('total') == total and ck.get('k') == args.k:
+    if ck.get('total') == total and ck.get('k') == args.k and ck.get('k_mix', '') == args.k_mix and ck.get('seed', 42) == args.seed:
         model.load_state_dict(ck['model_state_dict']); opt.load_state_dict(ck['opt']); sched.load_state_dict(ck['sched'])
         step0 = ck['step']
         say(f'LW resume from {last} at step {step0}/{total}')
     else:
         say(f'LW {last} belongs to another configuration: starting from step 0')
-say(f'LW train: {total} AdamW steps x {per_step} queries, k {args.k}, pool {args.pool}, lr {args.lr}/{args.head_lr}, '
+say(f'LW train: {total} AdamW steps x {per_step} queries, list sizes {KS} used in turn (negatives from the CE top-{[pool_for(K) for K in KS]}), '
+    f'queries per forward {[max(1, min(args.micro, args.max_cells // K)) for K in KS]}, seed {args.seed}, lr {args.lr}/{args.head_lr}, '
     f'review/candidate budget {args.rev_len}/{args.cand_len} tokens, device {dev}')
 if step0 == 0:
     evaluate(min(args.eval_k[0], v_c.shape[1]), 'step 0')
@@ -309,20 +341,24 @@ model.train()
 t0 = time.time(); run_loss = run_acc = 0.0; run_n = 0; ntok = 0
 for step in range(step0, total):
     opt.zero_grad(set_to_none=True)
-    for a in range(args.accum):
-        rows = qorder[(step * args.accum + a) * args.micro:(step * args.accum + a + 1) * args.micro]
-        r_ = np.random.default_rng(100003 * step + a)                       # sampling depends only on the step: resumable
+    K = KS[step % len(KS)]                                                  # one list size per step
+    chunk = max(1, min(args.micro, args.max_cells // K))                    # queries per forward
+    step_rows = qorder[step * per_step:(step + 1) * per_step]
+    for a in range(0, len(step_rows), chunk):
+        rows = step_rows[a:a + chunk]
+        # sampling depends only on the step: resumable (with the defaults this is the sampling of the first run)
+        r_ = np.random.default_rng(100003 * step + a // chunk + 7919 * (args.seed - 42))
         batch, tgt = [], []
         for i in rows:
-            negs = r_.choice(neg_pool[i], args.k - 1, replace=False)
-            cands = np.concatenate([[t_gold[i]], negs]); perm = r_.permutation(args.k)
+            negs = r_.choice(neg_pool[i][:pool_for(K)], K - 1, replace=False)
+            cands = np.concatenate([[t_gold[i]], negs]); perm = r_.permutation(K)
             batch.append((t_q[i], cands[perm])); tgt.append(int(np.where(perm == 0)[0][0]))
         I, M, S = build(batch); ntok += int(M.sum())
         with torch.autocast(**amp):
-            lg = model(I, M, S, args.k).float()
+            lg = model(I, M, S, K).float()
         y = torch.tensor(tgt, device=dev)
         loss = F.cross_entropy(lg, y)
-        (loss / args.accum).backward()
+        (loss * len(rows) / len(step_rows)).backward()
         run_loss += loss.item() * len(rows); run_acc += (lg.argmax(1) == y).float().sum().item(); run_n += len(rows)
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     opt.step(); sched.step()
@@ -334,22 +370,22 @@ for step in range(step0, total):
         run_loss = run_acc = 0.0; run_n = 0
     if done % args.save_every == 0 and done < total:
         torch.save({'model_state_dict': model.state_dict(), 'opt': opt.state_dict(), 'sched': sched.state_dict(),
-                    'step': done, 'total': total, 'k': args.k}, last + '.tmp')
+                    'step': done, 'total': total, 'k': args.k, 'k_mix': args.k_mix, 'seed': args.seed}, last + '.tmp')
         os.replace(last + '.tmp', last)
     if done % args.eval_every == 0 and done < total:
         evaluate(min(args.eval_k[0], v_c.shape[1]), f'step {done}')
 
 torch.save({'model_state_dict': model.state_dict(), 'args': vars(args)}, os.path.join(OUT, 'weights.pt'))
 tok.save_pretrained(os.path.join(OUT, 'tokenizer'))
-best = {}
+best, best_neutral = {}, {}
 for K in args.eval_k:
     K = min(K, v_c.shape[1])
-    lw, cvv = evaluate(K, 'final')
-    best[K] = float(cvv)
+    lw, cvv, gain_n = evaluate(K, 'final')
+    best[K] = float(cvv); best_neutral[K] = gain_n
     np.savez(os.path.join(OUT, f'val_scores_k{K}.npz'), qidx=v_q, cands=v_c[:, :K], prior=v_s[:, :K], listwise=lw.astype(np.float32),
              gold=v_gold)
-save_manifest('lw_' + args.tag, args, steps=total, val_cv_r10=best, train_queries=int(len(t_q)))
+save_manifest('lw_' + args.tag, args, steps=total, val_cv_r10=best, val_neutral_gain=best_neutral, train_queries=int(len(t_q)))
 if os.path.exists(last):
     os.remove(last)
-say('LW_FINAL', json.dumps(best), '| weights', os.path.join(OUT, 'weights.pt'))
+say('LW_FINAL', json.dumps(best), '| gain over the class-neutral prior', json.dumps(best_neutral), '| weights', os.path.join(OUT, 'weights.pt'))
 say('LISTWISE DONE')

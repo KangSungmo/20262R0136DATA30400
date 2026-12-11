@@ -2,11 +2,15 @@
 # GPU ~1 h. DIAGNOSTIC: does the listwise reranker lw1 (reviews + top-20 candidates in one input) help on the TEST set?
 # Base ranking = the best Kaggle file so far (final + review-match w_rev 0.2 + era median lam 1/1, 0.82979).
 #   bash v2/job.sh lwtest bash run_lw_test.sh        log ~/SageMaker/logs/lwtest.log, ends RUN_LW_TEST DONE
-# Resumable: listwise scoring continues from v2_outputs/lw1_test_scores.partial.npz.
+#   TAG=lw2 LW_K=30 bash v2/job.sh lwtest bash run_lw_test.sh     another model / lists of 30 (about 1.4x the time)
+# Resumable: listwise scoring continues from v2_outputs/<TAG>_test_scores*.partial.npz.
 set -euo pipefail
 cd "$(dirname "$0")"
 O=${OUT_DIR:-../v2_outputs}
 TAG=${TAG:-lw1}
+K=${LW_K:-20}
+SUF=$([ "$K" = 20 ] && echo "" || echo "_k$K")       # files of the default (20) keep their old names
+SC=$O/${TAG}_test_scores$SUF.npz
 ERA=${ERA:-era_cal.py}
 U=${UNION:-$O/union_test_seen_r0.2.npz}
 BASE=${BASE:-$O/submission_seen_r0.2_d0.0_era.csv}
@@ -18,9 +22,9 @@ echo "== 1/3 dump of the test ranking (CPU) $(date)"
 if [ -f $O/lwtest_base_check.csv ] && [ -f $BASE ]; then
   cmp -s $BASE $O/lwtest_base_check.csv && echo "LW_TEST_REPRO OK: the dumped ranking is the $(basename $BASE) ranking" || { echo "LW_TEST_REPRO DIFF: the dump is not the ranking of $BASE"; exit 1; }
 fi
-echo "== 2/3 listwise scores for the top-20 of every test query (GPU) $(date)"
-[ -f $O/${TAG}_test_scores.npz ] || python listwise_rerank.py --tag $TAG --score_dump $O/era_dump_test.npz --score_out $O/${TAG}_test_scores.npz --score_k 20 ${LW_ARGS:-}
+echo "== 2/3 listwise scores for the top-$K of every test query (GPU) $(date)"
+[ -f $SC ] || python listwise_rerank.py --tag $TAG --score_dump $O/era_dump_test.npz --score_out $SC --score_k $K ${LW_ARGS:-}
 echo "== 3/3 submissions $(date)"
-python lw_combine.py --dump $O/era_dump_test.npz --scores $O/${TAG}_test_scores.npz --prefix $O/submission_${TAG} --base $BASE
-ls -l $O/submission_${TAG}_*.csv
+python lw_combine.py --dump $O/era_dump_test.npz --scores $SC --prefix $O/submission_${TAG}$SUF --base $BASE
+ls -l $O/submission_${TAG}${SUF}_*.csv
 echo "RUN_LW_TEST DONE $(date)"
