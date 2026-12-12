@@ -24,10 +24,14 @@ from common import load_all, load_split, set_seed, OUT_DIR
 
 p = argparse.ArgumentParser()
 p.add_argument('--stage', required=True, choices=['train', 'val', 'test', 'pick'])
-p.add_argument('--tag', default='C', choices=['C', 'B', 'U'])
+p.add_argument('--tag', default='C', choices=['C', 'B', 'U', 'SC', 'SR'])
+p.add_argument('--tol', type=float, default=0.5, help='SC/SR: a couple is kept if its two |margins| differ by at most this many std')
+p.add_argument('--holdout', type=int, default=600, help='SC/SR: train queries held out with all their couples (TRAIN-HELDOUT)')
+p.add_argument('--min_pairs', type=int, default=20000, help='SC/SR: under this total, redo the matching with tolerance 1.0')
+p.add_argument('--pairs_only', action='store_true', help='SC/SR: build the pair set, print PAIR_STATS / PAIR_BALANCE, stop (CPU, no tokenizer)')
 p.add_argument('--init', default=os.path.join(OUT_DIR, 'cross_epoch02_weights.pt'))
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
-p.add_argument('--epochs', type=float, default=0, help='0 = C 2, B 1, U 3')
+p.add_argument('--epochs', type=float, default=0, help='0 = C 2, B 1, U 3, SC 1, SR 3')
 p.add_argument('--bs', type=int, default=32)
 p.add_argument('--eval_bs', type=int, default=128)
 p.add_argument('--lr', type=float, default=2e-5)
@@ -49,6 +53,7 @@ p.add_argument('--suffix', default='', help='smoke: output dir pair_<TAG><suffix
 args = p.parse_args()
 set_seed(args.seed)
 FAKE = os.environ.get('PAIR_FAKE') == '1'
+V2 = args.tag in ('SC', 'SR')                           # retry design: mirror-matched couples, query batches, last checkpoint
 TAG = args.tag
 OUT = os.path.join(OUT_DIR, 'pair_' + TAG + args.suffix)
 os.makedirs(OUT, exist_ok=True)
@@ -100,7 +105,7 @@ def metadata_text(item):
     return ' [SEP] '.join(parts) or 'Product metadata not available'
 
 
-if FAKE:
+if FAKE or args.pairs_only:
     class FakeTok:
         cls_token_id, sep_token_id, pad_token_id = 1, 2, 0
 
@@ -205,16 +210,18 @@ class FakeEnc(nn.Module):
         return type('O', (), {'last_hidden_state': h})
 
 
-def new_model(weights):
-    """weights: CE epoch_02 (train start; the ranking head is re-initialised, see below) or a pair-model state dict"""
+def new_model(weights, pretrained=False):
+    """weights: CE epoch_02 (train start; the ranking head is re-initialised, see below) or a pair-model state dict.
+    pretrained=True (arm SR): the raw MLM backbone from the hub, no CE weights at all."""
     if FAKE:
         m = ModernCross(FakeEnc(), 32)
     else:
         cfg = AutoConfig.from_pretrained(args.backbone)
         if hasattr(cfg, 'reference_compile'):
             cfg.reference_compile = False
-        m = ModernCross(AutoModel.from_config(cfg, attn_implementation='sdpa'), cfg.hidden_size)
-    if weights and not (FAKE and weights == args.init):
+        enc = AutoModel.from_pretrained(args.backbone, config=cfg, attn_implementation='sdpa') if pretrained else AutoModel.from_config(cfg, attn_implementation='sdpa')
+        m = ModernCross(enc, cfg.hidden_size)
+    if weights and not pretrained and not (FAKE and weights == args.init):
         st = torch.load(weights, map_location='cpu', weights_only=False)
         st = st.get('model_state_dict', st)
         m.load_state_dict({k: v for k, v in st.items() if not k.startswith('aspect_heads')}, strict=True)
@@ -326,6 +333,37 @@ def acc_line(pr, br, bk):
             ' | '.join(f'{BUCKETS[b]}: {pr[bk == b].mean():.3f} (n {int((bk == b).sum())})' for b in range(4) if (bk == b).any()))
 
 
+def sym_acc(pr, bk):
+    """mean of the two mirrored bucket means: near = (above within 1 std, below within 1 std), far = (above > 1 std, below beyond 1 std)"""
+    a = [pr[bk == b].mean() if (bk == b).any() else np.nan for b in range(4)]
+    near, far = np.nanmean([a[1], a[2]]), np.nanmean([a[0], a[3]])
+    return float(np.nanmean([near, far])), float(near), float(far)
+
+
+def sym_line(pr, bk):
+    sy, near, far = sym_acc(pr, bk)
+    return (f'SYMMETRIC ACCURACY {sy:.3f} (near pair {near:.3f}, far pair {far:.3f}) | overall {pr.mean():.3f} on {len(pr)} gold-vs-rival pairs | ' +
+            ' | '.join(f'{BUCKETS[b]}: {pr[bk == b].mean():.3f} (n {int((bk == b).sum())})' for b in range(4) if (bk == b).any()))
+
+
+def quick_set(model, split, q, g, r, d):
+    """gold-vs-rival pairs given as arrays (query, gold item, rival item, d = (rival - gold) / std), both orders -> (pair right, bucket)"""
+    items = []
+    for a, b, c in zip(q, g, r):
+        items += [(split, a, b, c), (split, a, c, b)]
+    f = score_items(model, items).reshape(-1, 2)
+    return (f[:, 0] - f[:, 1]) > 0, bucket_of(np.asarray(d))
+
+
+def val_window_pairs():
+    qs = np.where(g_in)[0]; q, g, r, d = [], [], [], []
+    for i in qs:
+        for j in range(NW):
+            if j != g_pos[i]:
+                q.append(v_q[i]); g.append(Cb[i, LO + g_pos[i]]); r.append(Cb[i, LO + j]); d.append((Sb[i, LO + j] - Sb[i, LO + g_pos[i]]) / (v_std[i] + 1e-9))
+    return np.array(q), np.array(g), np.array(r), np.array(d)
+
+
 def quick_val(model):
     """gold vs each of the other 10 window items, both orders, on val queries whose gold sits at base ranks 5-15"""
     qs = np.where(g_in)[0]
@@ -344,6 +382,201 @@ def quick_val(model):
     pr, br, bk = gold_pairs(s)
     return float(pr.mean()), acc_line(pr, br, bk)
 
+
+# =====================================================================================================
+# Retry design (arms SC / SR): mirror-matched couples inside each query, whole-query batches, last checkpoint, symmetric accuracy
+if args.stage == 'train' and V2:
+    W_FINAL = os.path.join(OUT, 'weights.pt')
+    if os.path.exists(W_FINAL) and not args.pairs_only:
+        say(f'PAIR_TRAIN DONE (already there: {W_FINAL})'); sys.exit(0)
+    T = np.load(os.path.join(OUT_DIR, 'train_cross_top50.npz'))
+    keep = np.array([train[q]['query_id'] in tr_ids for q in T['qidx']])
+    tq, tc, ts = T['qidx'][keep], T['cands'][keep], T['scores'][keep]
+    o = np.argsort(-ts, 1, kind='stable'); tc = np.take_along_axis(tc, o, 1)[:, :K]; ts = np.take_along_axis(ts, o, 1)[:, :K].astype(np.float64)
+    ft = np.load(os.path.join(P_, 'feats_train.npz')); n = len(ft['qidx'])
+    assert (ft['qidx'] == tq[:n]).all() and (ft['cands'] == tc[:n]).all(), 'feats_train lists differ'
+    tq, tc, ts = tq[:n], tc[:n], ts[:n]
+    tlw = ft['logit'].astype(np.float64)
+    tg = np.array([item_index[train[q]['item_id']] for q in tq])
+    assert not (set(tq.tolist()) & set(V['qidx'].tolist())), 'LEAK: a val query is in the train lists'
+    comb = zs(ts) + args.lw_w * zs(tlw)
+    inl = (tc == tg[:, None]).any(1); gp = np.argmax(tc == tg[:, None], 1)
+    qs = np.where(inl)[0]
+    if args.limit:
+        qs = qs[:args.limit]
+
+    def mine(tol):
+        """rows: (query row, rival position, signed margin m = (COMB(gold) - COMB(rival)) / std, couple id). Every above rival (m < 0) is
+        coupled with a distinct below rival of the same query whose margin is closest to |m|; kept only if the two |margins| differ <= tol."""
+        rows, cid = [], 0
+        for q in qs:
+            sd = comb[q].std() + 1e-9; m = (comb[q, gp[q]] - comb[q]) / sd
+            ab = sorted([j for j in range(K) if j != gp[q] and m[j] < 0], key=lambda j: -m[j])          # nearest above first
+            be = [j for j in range(K) if j != gp[q] and m[j] >= 0]
+            for j in ab:
+                if not be:
+                    break
+                k = min(be, key=lambda k_: abs(m[k_] + m[j]))
+                if abs(m[k] + m[j]) <= tol:
+                    rows += [(q, j, m[j], cid), (q, k, m[k], cid)]; cid += 1; be.remove(k)
+        return np.array(rows, np.float64).reshape(-1, 4)
+
+    tol = args.tol; allp = mine(tol)
+    if len(allp) < args.min_pairs and not args.limit:
+        say(f'PAIR_TOL: only {len(allp)} pairs at tolerance {tol} std -> redoing with tolerance 1.0 std'); tol = 1.0; allp = mine(tol)
+    say(f'PAIR_TOL {tol} std: {len(allp)} pairs = {len(allp) // 2} couples from {len(np.unique(allp[:, 0]))} queries (gold in the CE top-20 list: {len(qs)} queries)')
+    # The couples balance the COMB preference exactly, but not CE alone or lwx alone (checked on the real lists: gold CE-preferred in .42 of
+    # the pairs, lwx-preferred in .65), and a CE-initialised encoder can read the CE preference. So keep the largest subset of couples in which
+    # all three are balanced: per couple, c = (pairs where the gold is CE-preferred) - 1 and l = the same for lwx, both in {-1, 0, 1};
+    # choose how many couples of each (c, l) type to keep (linear programme: max total, sum c = 0, sum l = 0), then draw them at random.
+    from scipy.optimize import linprog
+    zc, zl = zs(ts), zs(tlw)
+    aq, aj, ac = allp[:, 0].astype(int), allp[:, 1].astype(int), allp[:, 3].astype(int)
+    c_ce = (np.bincount(ac, zc[aq, gp[aq]] > zc[aq, aj]) - 1).astype(int); c_lw = (np.bincount(ac, zl[aq, gp[aq]] > zl[aq, aj]) - 1).astype(int)
+    keys = [(a_, b_) for a_ in (-1, 0, 1) for b_ in (-1, 0, 1)]
+    have = {k: np.where((c_ce == k[0]) & (c_lw == k[1]))[0] for k in keys}
+    lp = linprog([-1] * 9, A_eq=[[k[0] for k in keys], [k[1] for k in keys]], b_eq=[0, 0], bounds=[(0, len(have[k])) for k in keys])
+    if not lp.success:
+        die('balance LP failed')
+    r_b = np.random.default_rng(args.seed + 7); keep_c = np.zeros(len(c_ce), bool)
+    for k, x in zip(keys, lp.x):
+        keep_c[r_b.permutation(have[k])[:int(np.floor(x + 1e-6))]] = True
+    say(f'PAIR_SUBSET: {int(keep_c.sum())} of {len(c_ce)} couples kept so that CE alone and lwx alone are balanced too | kept per (CE, lwx) type: ' +
+        ', '.join(f'{k}: {int(keep_c[have[k]].sum())}/{len(have[k])}' for k in keys))
+    allp = allp[keep_c[ac]]
+    if len(allp) < args.min_pairs and not args.limit:
+        say(f'PAIR_SUBSET WARNING: {len(allp)} pairs is under {args.min_pairs}')
+    # hold out whole queries (never trained on)
+    uq_all = np.unique(allp[:, 0]).astype(int)
+    ho_q = np.random.default_rng(args.seed).permutation(uq_all)[:min(args.holdout, len(uq_all) // 5)]
+    is_ho = np.isin(allp[:, 0].astype(int), ho_q)
+    hop, trp = allp[is_ho], allp[~is_ho]
+    # per-product rival cap on the training part: p99 of the rival counts; over the cap whole couples go, largest |margin| first
+    prod_of = lambda a: tc[a[:, 0].astype(int), a[:, 1].astype(int)]
+    cnt = np.bincount(prod_of(trp), minlength=len(cat)); nz0 = cnt[cnt > 0]; cap = int(np.ceil(np.percentile(nz0, 99)))
+    cmax = {}
+    for r_ in trp:
+        cmax[int(r_[3])] = max(cmax.get(int(r_[3]), 0.0), abs(r_[2]))
+    rows_of = {}
+    for i, r_ in enumerate(trp):
+        rows_of.setdefault(int(r_[3]), []).append(i)
+    alive = np.ones(len(trp), bool); pr_ = prod_of(trp); dropped = 0
+    for c in sorted(cmax, key=lambda c_: -cmax[c_]):
+        ii = rows_of[c]
+        if any(cnt[pr_[i]] > cap for i in ii):
+            for i in ii:
+                cnt[pr_[i]] -= 1; alive[i] = False
+            dropped += 1
+    trp = trp[alive]
+    pq, pj, pm, pc = trp[:, 0].astype(int), trp[:, 1].astype(int), trp[:, 2], trp[:, 3].astype(int)
+    hq, hj, hm = hop[:, 0].astype(int), hop[:, 1].astype(int), hop[:, 2]
+    assert not (set(pq.tolist()) & set(hq.tolist())), 'a held-out query is in the training pairs'
+    assert (np.bincount(pc)[np.unique(pc)] == 2).all(), 'a couple is incomplete'
+    cnt = np.bincount(tc[pq, pj], minlength=len(cat)); nz = cnt[cnt > 0]
+    qt = lambda a: [round(float(x), 3) for x in np.percentile(np.abs(a), [25, 50, 75])]
+    stats = dict(variant=TAG, design='mirror-matched couples', tolerance_std=tol, pairs=int(len(trp)), couples=int(len(trp) // 2), queries=int(len(np.unique(pq))),
+                 heldout_queries=int(len(np.unique(hq))), heldout_pairs=int(len(hop)), abs_margin_quartiles=qt(pm),
+                 abs_margin_quartiles_above=qt(pm[pm < 0]), abs_margin_quartiles_below=qt(pm[pm >= 0]), cap=cap, couples_dropped_by_cap=dropped,
+                 rival_count=dict(products=int(len(nz)), p50=float(np.percentile(nz, 50)), p90=float(np.percentile(nz, 90)), p99=float(np.percentile(nz, 99)), max=int(nz.max())),
+                 share_rivals_that_are_train_gold=float(np.isin(tc[pq, pj], tg).mean()))
+    say('PAIR_STATS ' + json.dumps(stats))
+    bal = dict(comb=float((pm > 0).mean()), ce=float((zc[pq, gp[pq]] > zc[pq, pj]).mean()), lwx=float((zl[pq, gp[pq]] > zl[pq, pj]).mean()),
+               mean_signed_margin=float(pm.mean()))
+    say(f'PAIR_BALANCE {TAG}: share of training pairs in which the gold is the preferred item: COMB (mining ranking) {bal["comb"]:.3f} | CE alone {bal["ce"]:.3f} | '
+        f'lwx alone {bal["lwx"]:.3f} | mean signed margin {bal["mean_signed_margin"]:+.3f} std (0 = the base preference says nothing about the label)')
+    if not args.limit and not all(0.45 <= bal[k] <= 0.55 for k in ('comb', 'ce', 'lwx')):
+        die(f'PAIR_BALANCE outside .45-.55: {bal}')
+    np.savez(os.path.join(OUT, 'pairs.npz'), qidx=tq[pq], gold=tg[pq], rival=tc[pq, pj], margin=pm.astype(np.float32), couple=pc,
+             heldout_qidx=tq[hq], heldout_gold=tg[hq], heldout_rival=tc[hq, hj], heldout_margin=hm.astype(np.float32),
+             rival_items=np.where(cnt > 0)[0], rival_counts=nz)
+    if args.pairs_only:
+        say(f'PAIR_PAIRS_ONLY DONE {TAG}'); sys.exit(0)
+
+    # ---- whole-query batches: all pairs of a query in one optimizer step, a query never in two steps of an epoch ----
+    epochs = int(args.epochs or {'SC': 1, 'SR': 3}[TAG])
+    by_q = {}
+    for i, q in enumerate(pq):
+        by_q.setdefault(int(q), []).append(i)
+    qkeys = np.array(sorted(by_q))
+
+    def epoch_batches(ep):
+        r_ = np.random.default_rng(args.seed * 1000 + ep); out, cur = [], []
+        for q in r_.permutation(qkeys):
+            if cur and len(cur) + len(by_q[int(q)]) > args.bs:
+                out.append(np.array(cur)); cur = []
+            cur += by_q[int(q)]
+        if cur:
+            out.append(np.array(cur))
+        return out, r_.random(len(pq)) < 0.5             # gold on side A or B, drawn per pair, seeded
+
+    plan = [epoch_batches(ep) for ep in range(epochs)]
+    sched_b = [(ep, b) for ep in range(epochs) for b in plan[ep][0]]
+    total = len(sched_b); ep_end = np.cumsum([len(plan[ep][0]) for ep in range(epochs)]).tolist()
+    cks = sorted(set(ep_end + ([max(1, total // 2)] if epochs == 1 else [])))
+    for ep in range(epochs):                             # design check: a query sits in exactly one step per epoch
+        owner = {}
+        for bi, b in enumerate(plan[ep][0]):
+            for q in set(pq[b].tolist()):
+                assert owner.setdefault(q, bi) == bi, 'a query is split over two steps'
+        assert len(owner) == len(qkeys)
+    vq_, vg_, vr_, vd_ = val_window_pairs()
+    hd_ = -hm                                            # d = (rival - gold) / std
+    query_tokens('train', np.concatenate([tq[pq], tq[hq], vq_])); prod_tokens(np.concatenate([tg[pq], tc[pq, pj], tg[hq], tc[hq, hj], vg_, vr_]))
+    model = new_model(args.init, pretrained=(TAG == 'SR'))
+    nn.init.normal_(model.ranking_head.weight, std=0.02); nn.init.zeros_(model.ranking_head.bias)
+    opt = torch.optim.AdamW([{'params': model.encoder.parameters(), 'lr': args.lr}, {'params': model.ranking_head.parameters(), 'lr': args.head_lr}],
+                            weight_decay=args.wd)
+    wu = max(1, int(total * args.warmup))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s_: (s_ + 1) / wu if s_ < wu else max(0.0, (total - s_) / max(1, total - wu)))
+    step, hist, loss_acc = 0, [], []
+    LAST = os.path.join(OUT, 'last.pt')
+    if os.path.exists(LAST):
+        ck = torch.load(LAST, map_location='cpu', weights_only=False)
+        if ck['total'] == total and ck['pairs'] == len(trp):
+            model.load_state_dict(ck['model']); opt.load_state_dict(ck['opt']); sched.load_state_dict(ck['sched']); step, hist = ck['step'], ck['hist']
+            say(f'PAIR resume at step {step}/{total}')
+    say(f'PAIR train {TAG}: init {"raw " + args.backbone + " (MLM only)" if TAG == "SR" else args.init}, {len(trp)} pairs from {len(qkeys)} queries, '
+        f'{epochs} epoch(s) = {total} steps of whole queries (mean {len(trp) * epochs / total:.1f} pairs per step), checkpoints at {cks}, lr {args.lr} (head {args.head_lr}), warmup {wu}')
+
+    def measure(label):
+        pv, bv = quick_set(model, 'train', vq_, vg_, vr_, vd_)
+        ph, bh = quick_set(model, 'train', tq[hq], tg[hq], tc[hq, hj], hd_)
+        say(f'PAIR_QUICK {TAG} {label} VAL window pairs: {sym_line(pv, bv)}')
+        say(f'PAIR_QUICK {TAG} {label} TRAIN-HELDOUT couples: {sym_line(ph, bh)}')
+        return dict(val_sym=sym_acc(pv, bv)[0], val_acc=float(pv.mean()), heldout_sym=sym_acc(ph, bh)[0], heldout_acc=float(ph.mean()))
+
+    if step == 0:
+        measure('step 0 (before training)')
+    t0 = time.time(); s_start = step; seen = 0
+    while step < total:
+        ep, idx = sched_b[step]; flip = plan[ep][1]; model.train()
+        seqs = [build('train', tq[pq[i]], tc[pq[i], pj[i]], tg[pq[i]]) if flip[i] else build('train', tq[pq[i]], tg[pq[i]], tc[pq[i], pj[i]]) for i in idx]
+        y = torch.tensor([0.0 if flip[i] else 1.0 for i in idx], device=dev)
+        ids, mask = collate(seqs)
+        with torch.autocast(dev, dtype=torch.bfloat16, enabled=dev == 'cuda'):
+            lo_ = model(ids, mask)
+        loss = F.binary_cross_entropy_with_logits(lo_.float(), y)
+        opt.zero_grad(set_to_none=True); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
+        step += 1; seen += len(idx); loss_acc.append(loss.item())
+        if step % 100 == 0:
+            el = time.time() - t0
+            say(f'  step {step}/{total} loss {np.mean(loss_acc[-100:]):.4f} | {seen / el:.0f} pairs/s, ETA {(total - step) * el / (step - s_start) / 60:.0f} min')
+        if step in cks:
+            tl = float(np.mean(loss_acc)) if loss_acc else float('nan'); loss_acc = []
+            lab = f'step {step} ({"epoch " + str(ep_end.index(step) + 1) + " end" if step in ep_end else "50%"}), mean train loss since last checkpoint {tl:.4f},'
+            hist.append(dict(step=step, train_loss=tl, **measure(lab)))
+            torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), step=step, hist=hist, total=total, pairs=len(trp)), LAST + '.tmp')
+            os.replace(LAST + '.tmp', LAST)
+    say(f'PAIR_CKPT {TAG}: ' + ' | '.join(f'step {h["step"]} loss {h["train_loss"]:.4f} val symmetric {h["val_sym"]:.3f} train-heldout symmetric {h["heldout_sym"]:.3f}' for h in hist) +
+        ' -> using the LAST checkpoint (no picking)')
+    torch.save(model.state_dict(), W_FINAL)
+    os.remove(LAST)
+    tok.save_pretrained(OUT)
+    json.dump(dict(args=vars(args), git=git, seed=args.seed, pair_stats=stats, pair_balance=bal, checkpoints=hist, used='last', epochs=epochs, steps=total,
+                   init=('raw ' + args.backbone) if TAG == 'SR' else args.init, head='re-initialised (normal 0.02)', torch=torch.__version__,
+                   batching='whole queries per step, a query once per epoch'), open(os.path.join(OUT, 'manifest.json'), 'w'), indent=1, default=str)
+    say(f'PAIR_TRAIN DONE {TAG} {time.strftime("%H:%M:%S")}')
+    sys.exit(0)
 
 # =====================================================================================================
 if args.stage == 'train':
@@ -533,6 +766,7 @@ if args.stage == 'val':
         f'({dis.mean():.3f}), pair model right in {pr[dis].mean() if dis.any() else float("nan"):.3f} of those | NET FLIPS {net:+d} '
         f'(pair right & base wrong {int((pr & ~br).sum())}, pair wrong & base right {int((~pr & br).sum())})')
     say(f'PAIR_VAL {TAG} accuracy: {acc_line(pr, br, bk)}')
+    say(f'PAIR_VAL {TAG} symmetric: {sym_line(pr, bk)}')
     say(f'PAIR_VAL {TAG} base accuracy per bucket: ' + ' | '.join(f'{BUCKETS[b]}: {br[bk == b].mean():.3f}' for b in range(4) if (bk == b).any()))
     say(f'PAIR_VAL {TAG} train-product share of the top-10: before {share(Cb):.3f} after (fitted lambda) {share(C_fit):.3f} | R@1 unchanged by design (ranks 1-4 fixed)')
     say(f'PAIR_VAL {TAG} sub-window 8-13 (report only): in-sample ' + ' '.join(f'{lam_name(l)}:{res2[l].mean():.4f}' for l in LAMS) + f' | CV2 {cv2.mean():.4f} ({(cv2.mean() - h_base.mean()) * 100:+.2f}pt)')
@@ -540,7 +774,7 @@ if args.stage == 'val':
         f'({int((cnts > 0).sum())} of them were training rivals)')
     json.dump(dict(tag=TAG, net_flips=net, fit_lam=lam_name(fit), cv2=float(cv.mean()), base=float(h_base.mean()), in_sample={lam_name(l): float(res[l].mean()) for l in LAMS},
                    won=int((cv & ~h_base).sum()), lost=int((h_base & ~cv).sum()), disagree=int(dis.sum()), pair_right_share=float(pr[dis].mean()) if dis.any() else None,
-                   pair_acc=float(pr.mean()), base_acc=float(br.mean()), corr_count_score=corr), open(os.path.join(OUT, 'val_summary.json'), 'w'), indent=1)
+                   pair_acc=float(pr.mean()), base_acc=float(br.mean()), corr_count_score=corr, sym_acc=sym_acc(pr, bk)[0]), open(os.path.join(OUT, 'val_summary.json'), 'w'), indent=1)
     say(f'PAIR_VAL DONE {TAG} {time.strftime("%H:%M:%S")}')
     sys.exit(0)
 
