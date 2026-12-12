@@ -31,7 +31,7 @@ p.add_argument('--min_pairs', type=int, default=20000, help='SC/SR: under this t
 p.add_argument('--pairs_only', action='store_true', help='SC/SR: build the pair set, print PAIR_STATS / PAIR_BALANCE, stop (CPU, no tokenizer)')
 p.add_argument('--init', default=os.path.join(OUT_DIR, 'cross_epoch02_weights.pt'))
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
-p.add_argument('--epochs', type=float, default=0, help='0 = C 2, B 1, U 3, SC 1, SR 3')
+p.add_argument('--epochs', type=float, default=0, help='0 = C 2, B 1, U 3, SC 3, SR 5')
 p.add_argument('--bs', type=int, default=32)
 p.add_argument('--eval_bs', type=int, default=128)
 p.add_argument('--lr', type=float, default=2e-5)
@@ -486,14 +486,45 @@ if args.stage == 'train' and V2:
         f'lwx alone {bal["lwx"]:.3f} | mean signed margin {bal["mean_signed_margin"]:+.3f} std (0 = the base preference says nothing about the label)')
     if not args.limit and not all(0.45 <= bal[k] <= 0.55 for k in ('comb', 'ce', 'lwx')):
         die(f'PAIR_BALANCE outside .45-.55: {bal}')
-    np.savez(os.path.join(OUT, 'pairs.npz'), qidx=tq[pq], gold=tg[pq], rival=tc[pq, pj], margin=pm.astype(np.float32), couple=pc,
+    # ---- leak test: can "A is the gold" be guessed from the base scores alone (random A/B sides)? 5-fold AUC, folds split by query ----
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.model_selection import GroupKFold
+    from sklearn.metrics import roc_auc_score
+    rk = lambda z_: np.argsort(np.argsort(-z_, 1, kind='stable'), 1)
+    zcomb = zs(comb); r_comb, r_ce, r_lw = rk(comb), rk(zc), rk(zl)
+    side = np.random.default_rng(args.seed + 11).random(len(pq)) < 0.5        # True: the gold is A
+    sg = np.where(side, 1.0, -1.0); gcol = gp[pq]
+    d_ = lambda M: sg * (M[pq, gcol] - M[pq, pj])                             # A - B
+    Xl = np.stack([d_(zcomb), d_(zc), d_(zl), np.abs(d_(zcomb)), np.abs(d_(zc)), np.abs(d_(zl)), d_(r_comb), d_(r_ce), d_(r_lw)], 1)
+    yl = side.astype(int)
+
+    def leak_auc(w=None):
+        oof = np.zeros(len(yl))
+        for tr_i, te_i in GroupKFold(5).split(Xl, yl, groups=pq):
+            m_ = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, max_leaf_nodes=15, random_state=args.seed)
+            m_.fit(Xl[tr_i], yl[tr_i], sample_weight=None if w is None else w[tr_i]); oof[te_i] = m_.predict_proba(Xl[te_i])[:, 1]
+        return float(roc_auc_score(yl, oof, sample_weight=w)), oof
+
+    auc0, oof = leak_auc()
+    pw = np.ones(len(pq))
+    if auc0 > 0.55 and not args.limit:
+        p_true = np.where(yl == 1, oof, 1 - oof); pw = np.clip(0.5 / np.clip(p_true, 1e-6, 1), 0.5, 2.0); pw = pw / pw.mean()
+        auc1, _ = leak_auc(pw)
+        say(f'PAIR_LEAK {TAG}: the answer side can be guessed from the base scores alone with AUC {auc0:.3f} (> .55) -> pairs weighted by the clipped inverse '
+            f'out-of-fold probability of their true side (0.5/p in [0.5, 2], mean 1); weighted AUC after {auc1:.3f}')
+    else:
+        auc1 = None
+        say(f'PAIR_LEAK {TAG}: the answer side can be guessed from the base scores alone (COMB, CE, lwx differences, their sizes, rank differences; '
+            f'gradient boosting, 5 folds by query) with AUC {auc0:.3f} (aim <= .55, .50 = no information) -> no pair weights')
+    stats['leak_auc'] = auc0; stats['leak_auc_weighted'] = auc1
+    np.savez(os.path.join(OUT, 'pairs.npz'), qidx=tq[pq], gold=tg[pq], rival=tc[pq, pj], margin=pm.astype(np.float32), couple=pc, weight=pw.astype(np.float32),
              heldout_qidx=tq[hq], heldout_gold=tg[hq], heldout_rival=tc[hq, hj], heldout_margin=hm.astype(np.float32),
              rival_items=np.where(cnt > 0)[0], rival_counts=nz)
     if args.pairs_only:
         say(f'PAIR_PAIRS_ONLY DONE {TAG}'); sys.exit(0)
 
     # ---- whole-query batches: all pairs of a query in one optimizer step, a query never in two steps of an epoch ----
-    epochs = int(args.epochs or {'SC': 1, 'SR': 3}[TAG])
+    epochs = int(args.epochs or {'SC': 3, 'SR': 5}[TAG])
     by_q = {}
     for i, q in enumerate(pq):
         by_q.setdefault(int(q), []).append(i)
@@ -512,7 +543,7 @@ if args.stage == 'train' and V2:
     plan = [epoch_batches(ep) for ep in range(epochs)]
     sched_b = [(ep, b) for ep in range(epochs) for b in plan[ep][0]]
     total = len(sched_b); ep_end = np.cumsum([len(plan[ep][0]) for ep in range(epochs)]).tolist()
-    cks = sorted(set(ep_end + ([max(1, total // 2)] if epochs == 1 else [])))
+    cks = sorted(set(ep_end))                           # quick metrics + checkpoint after every epoch
     for ep in range(epochs):                             # design check: a query sits in exactly one step per epoch
         owner = {}
         for bi, b in enumerate(plan[ep][0]):
@@ -555,7 +586,8 @@ if args.stage == 'train' and V2:
         ids, mask = collate(seqs)
         with torch.autocast(dev, dtype=torch.bfloat16, enabled=dev == 'cuda'):
             lo_ = model(ids, mask)
-        loss = F.binary_cross_entropy_with_logits(lo_.float(), y)
+        wt = torch.tensor(pw[idx], device=dev, dtype=torch.float32)
+        loss = (F.binary_cross_entropy_with_logits(lo_.float(), y, reduction='none') * wt).sum() / wt.sum()
         opt.zero_grad(set_to_none=True); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
         step += 1; seen += len(idx); loss_acc.append(loss.item())
         if step % 100 == 0:
@@ -564,15 +596,21 @@ if args.stage == 'train' and V2:
         if step in cks:
             tl = float(np.mean(loss_acc)) if loss_acc else float('nan'); loss_acc = []
             lab = f'step {step} ({"epoch " + str(ep_end.index(step) + 1) + " end" if step in ep_end else "50%"}), mean train loss since last checkpoint {tl:.4f},'
-            hist.append(dict(step=step, train_loss=tl, **measure(lab)))
+            hist.append(dict(step=step, epoch=ep_end.index(step) + 1, train_loss=tl, **measure(lab)))
+            torch.save(model.state_dict(), os.path.join(OUT, f'ck_{step}.pt'))
             torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), step=step, hist=hist, total=total, pairs=len(trp)), LAST + '.tmp')
             os.replace(LAST + '.tmp', LAST)
-    say(f'PAIR_CKPT {TAG}: ' + ' | '.join(f'step {h["step"]} loss {h["train_loss"]:.4f} val symmetric {h["val_sym"]:.3f} train-heldout symmetric {h["heldout_sym"]:.3f}' for h in hist) +
-        ' -> using the LAST checkpoint (no picking)')
-    torch.save(model.state_dict(), W_FINAL)
+    best = max(hist, key=lambda h: h['heldout_sym'])     # chosen on TRAIN-HELDOUT only; val is never used to choose (first maximum on ties)
+    say(f'PAIR_CKPT {TAG}: ' + ' | '.join(f'epoch {h["epoch"]} loss {h["train_loss"]:.4f} train-heldout symmetric {h["heldout_sym"]:.3f} val symmetric {h["val_sym"]:.3f}' for h in hist) +
+        f' -> using epoch {best["epoch"]} (best train-heldout symmetric accuracy; val not used for the choice)')
+    os.replace(os.path.join(OUT, f'ck_{best["step"]}.pt'), W_FINAL)
+    for h in hist:
+        f_ = os.path.join(OUT, f'ck_{h["step"]}.pt')
+        if os.path.exists(f_):
+            os.remove(f_)
     os.remove(LAST)
     tok.save_pretrained(OUT)
-    json.dump(dict(args=vars(args), git=git, seed=args.seed, pair_stats=stats, pair_balance=bal, checkpoints=hist, used='last', epochs=epochs, steps=total,
+    json.dump(dict(args=vars(args), git=git, seed=args.seed, pair_stats=stats, pair_balance=bal, checkpoints=hist, used=best, epochs=epochs, steps=total,
                    init=('raw ' + args.backbone) if TAG == 'SR' else args.init, head='re-initialised (normal 0.02)', torch=torch.__version__,
                    batching='whole queries per step, a query once per epoch'), open(os.path.join(OUT, 'manifest.json'), 'w'), indent=1, default=str)
     say(f'PAIR_TRAIN DONE {TAG} {time.strftime("%H:%M:%S")}')
