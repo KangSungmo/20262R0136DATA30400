@@ -24,7 +24,7 @@ from common import load_all, load_split, set_seed, OUT_DIR
 
 p = argparse.ArgumentParser()
 p.add_argument('--stage', required=True, choices=['train', 'val', 'test', 'pick'])
-p.add_argument('--tag', default='C', choices=['C', 'B', 'U', 'SC', 'SR'])
+p.add_argument('--tag', default='C', choices=['C', 'B', 'U', 'SC', 'SR', 'SCV'])
 p.add_argument('--tol', type=float, default=0.5, help='SC/SR: a couple is kept if its two |margins| differ by at most this many std')
 p.add_argument('--holdout', type=int, default=600, help='SC/SR: train queries held out with all their couples (TRAIN-HELDOUT)')
 p.add_argument('--min_pairs', type=int, default=20000, help='SC/SR: under this total, redo the matching with tolerance 1.0')
@@ -53,7 +53,10 @@ p.add_argument('--suffix', default='', help='smoke: output dir pair_<TAG><suffix
 args = p.parse_args()
 set_seed(args.seed)
 FAKE = os.environ.get('PAIR_FAKE') == '1'
-V2 = args.tag in ('SC', 'SR')                           # retry design: mirror-matched couples, query batches, last checkpoint
+V2 = args.tag in ('SC', 'SR', 'SCV')
+VALFT = args.tag == 'SCV'                                # further training of the SC model on val-query couples only (no val check possible after)
+if False:
+    V2 = args.tag in ('SC', 'SR')                           # retry design: mirror-matched couples, query batches, last checkpoint
 TAG = args.tag
 OUT = os.path.join(OUT_DIR, 'pair_' + TAG + args.suffix)
 os.makedirs(OUT, exist_ok=True)
@@ -389,16 +392,24 @@ if args.stage == 'train' and V2:
     W_FINAL = os.path.join(OUT, 'weights.pt')
     if os.path.exists(W_FINAL) and not args.pairs_only:
         say(f'PAIR_TRAIN DONE (already there: {W_FINAL})'); sys.exit(0)
-    T = np.load(os.path.join(OUT_DIR, 'train_cross_top50.npz'))
-    keep = np.array([train[q]['query_id'] in tr_ids for q in T['qidx']])
-    tq, tc, ts = T['qidx'][keep], T['cands'][keep], T['scores'][keep]
-    o = np.argsort(-ts, 1, kind='stable'); tc = np.take_along_axis(tc, o, 1)[:, :K]; ts = np.take_along_axis(ts, o, 1)[:, :K].astype(np.float64)
-    ft = np.load(os.path.join(P_, 'feats_train.npz')); n = len(ft['qidx'])
-    assert (ft['qidx'] == tq[:n]).all() and (ft['cands'] == tc[:n]).all(), 'feats_train lists differ'
-    tq, tc, ts = tq[:n], tc[:n], ts[:n]
-    tlw = ft['logit'].astype(np.float64)
-    tg = np.array([item_index[train[q]['item_id']] for q in tq])
-    assert not (set(tq.tolist()) & set(V['qidx'].tolist())), 'LEAK: a val query is in the train lists'
+    if VALFT:                                            # val queries only: the same top-20 lists the val CE scores and lwx scores were made on
+        cv_ = np.load(os.path.join(P_, 'ce_val_cross.npz'))
+        assert (cv_['qidx'] == fv['qidx']).all() and (cv_['cands'] == fv['cands']).all() and cv_['done'].all(), 'ce_val_cross lists differ from feats_val'
+        tq, tc, ts, tlw = fv['qidx'], fv['cands'].astype(np.int64), cv_['scores'].astype(np.float64), fv['logit'].astype(np.float64)
+        tg = V['gold'][:m_]
+        assert all(train[q]['query_id'] in va_ids for q in tq)
+        args.holdout = 0
+    else:
+        T = np.load(os.path.join(OUT_DIR, 'train_cross_top50.npz'))
+        keep = np.array([train[q]['query_id'] in tr_ids for q in T['qidx']])
+        tq, tc, ts = T['qidx'][keep], T['cands'][keep], T['scores'][keep]
+        o = np.argsort(-ts, 1, kind='stable'); tc = np.take_along_axis(tc, o, 1)[:, :K]; ts = np.take_along_axis(ts, o, 1)[:, :K].astype(np.float64)
+        ft = np.load(os.path.join(P_, 'feats_train.npz')); n = len(ft['qidx'])
+        assert (ft['qidx'] == tq[:n]).all() and (ft['cands'] == tc[:n]).all(), 'feats_train lists differ'
+        tq, tc, ts = tq[:n], tc[:n], ts[:n]
+        tlw = ft['logit'].astype(np.float64)
+        tg = np.array([item_index[train[q]['item_id']] for q in tq])
+        assert not (set(tq.tolist()) & set(V['qidx'].tolist())), 'LEAK: a val query is in the train lists'
     comb = zs(ts) + args.lw_w * zs(tlw)
     inl = (tc == tg[:, None]).any(1); gp = np.argmax(tc == tg[:, None], 1)
     qs = np.where(inl)[0]
@@ -422,7 +433,7 @@ if args.stage == 'train' and V2:
         return np.array(rows, np.float64).reshape(-1, 4)
 
     tol = args.tol; allp = mine(tol)
-    if len(allp) < args.min_pairs and not args.limit:
+    if len(allp) < args.min_pairs and not args.limit and not VALFT:
         say(f'PAIR_TOL: only {len(allp)} pairs at tolerance {tol} std -> redoing with tolerance 1.0 std'); tol = 1.0; allp = mine(tol)
     say(f'PAIR_TOL {tol} std: {len(allp)} pairs = {len(allp) // 2} couples from {len(np.unique(allp[:, 0]))} queries (gold in the CE top-20 list: {len(qs)} queries)')
     # The couples balance the COMB preference exactly, but not CE alone or lwx alone (checked on the real lists: gold CE-preferred in .42 of
@@ -444,11 +455,12 @@ if args.stage == 'train' and V2:
     say(f'PAIR_SUBSET: {int(keep_c.sum())} of {len(c_ce)} couples kept so that CE alone and lwx alone are balanced too | kept per (CE, lwx) type: ' +
         ', '.join(f'{k}: {int(keep_c[have[k]].sum())}/{len(have[k])}' for k in keys))
     allp = allp[keep_c[ac]]
-    if len(allp) < args.min_pairs and not args.limit:
+    if len(allp) < args.min_pairs and not args.limit and not VALFT:
         say(f'PAIR_SUBSET WARNING: {len(allp)} pairs is under {args.min_pairs}')
     # hold out whole queries (never trained on)
     uq_all = np.unique(allp[:, 0]).astype(int)
     ho_q = np.random.default_rng(args.seed).permutation(uq_all)[:min(args.holdout, len(uq_all) // 5)]
+    hop_n = len(ho_q)
     is_ho = np.isin(allp[:, 0].astype(int), ho_q)
     hop, trp = allp[is_ho], allp[~is_ho]
     # per-product rival cap on the training part: p99 of the rival counts; over the cap whole couples go, largest |margin| first
@@ -484,7 +496,7 @@ if args.stage == 'train' and V2:
                mean_signed_margin=float(pm.mean()))
     say(f'PAIR_BALANCE {TAG}: share of training pairs in which the gold is the preferred item: COMB (mining ranking) {bal["comb"]:.3f} | CE alone {bal["ce"]:.3f} | '
         f'lwx alone {bal["lwx"]:.3f} | mean signed margin {bal["mean_signed_margin"]:+.3f} std (0 = the base preference says nothing about the label)')
-    if not args.limit and not all(0.45 <= bal[k] <= 0.55 for k in ('comb', 'ce', 'lwx')):
+    if not args.limit and not all(0.45 <= bal[k] <= 0.55 for k in ('comb', 'ce', 'lwx')):   # noqa
         die(f'PAIR_BALANCE outside .45-.55: {bal}')
     # ---- leak test: can "A is the gold" be guessed from the base scores alone (random A/B sides)? 5-fold AUC, folds split by query ----
     from sklearn.ensemble import HistGradientBoostingClassifier
@@ -524,7 +536,7 @@ if args.stage == 'train' and V2:
         say(f'PAIR_PAIRS_ONLY DONE {TAG}'); sys.exit(0)
 
     # ---- whole-query batches: all pairs of a query in one optimizer step, a query never in two steps of an epoch ----
-    epochs = int(args.epochs or {'SC': 3, 'SR': 5}[TAG])
+    epochs = int(args.epochs or {'SC': 3, 'SR': 5, 'SCV': 3}[TAG])
     by_q = {}
     for i, q in enumerate(pq):
         by_q.setdefault(int(q), []).append(i)
@@ -554,7 +566,8 @@ if args.stage == 'train' and V2:
     hd_ = -hm                                            # d = (rival - gold) / std
     query_tokens('train', np.concatenate([tq[pq], tq[hq], vq_])); prod_tokens(np.concatenate([tg[pq], tc[pq, pj], tg[hq], tc[hq, hj], vg_, vr_]))
     model = new_model(args.init, pretrained=(TAG == 'SR'))
-    nn.init.normal_(model.ranking_head.weight, std=0.02); nn.init.zeros_(model.ranking_head.bias)
+    if not VALFT:                                        # SCV continues the trained pair model (args.init = pair_SC/weights.pt), head kept
+        nn.init.normal_(model.ranking_head.weight, std=0.02); nn.init.zeros_(model.ranking_head.bias)
     opt = torch.optim.AdamW([{'params': model.encoder.parameters(), 'lr': args.lr}, {'params': model.ranking_head.parameters(), 'lr': args.head_lr}],
                             weight_decay=args.wd)
     wu = max(1, int(total * args.warmup))
@@ -570,6 +583,9 @@ if args.stage == 'train' and V2:
         f'{epochs} epoch(s) = {total} steps of whole queries (mean {len(trp) * epochs / total:.1f} pairs per step), checkpoints at {cks}, lr {args.lr} (head {args.head_lr}), warmup {wu}')
 
     def measure(label):
+        if VALFT:                                        # val is being trained on and nothing is held out: no honest check exists
+            say(f'PAIR_QUICK {TAG} {label} (no check: the val queries are the training data)')
+            return dict(val_sym=float('nan'), val_acc=float('nan'), heldout_sym=float('nan'), heldout_acc=float('nan'))
         pv, bv = quick_set(model, 'train', vq_, vg_, vr_, vd_)
         ph, bh = quick_set(model, 'train', tq[hq], tg[hq], tc[hq, hj], hd_)
         say(f'PAIR_QUICK {TAG} {label} VAL window pairs: {sym_line(pv, bv)}')
@@ -600,7 +616,7 @@ if args.stage == 'train' and V2:
             torch.save(model.state_dict(), os.path.join(OUT, f'ck_{step}.pt'))
             torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), step=step, hist=hist, total=total, pairs=len(trp)), LAST + '.tmp')
             os.replace(LAST + '.tmp', LAST)
-    best = max(hist, key=lambda h: h['heldout_sym'])     # chosen on TRAIN-HELDOUT only; val is never used to choose (first maximum on ties)
+    best = hist[-1] if VALFT else max(hist, key=lambda h: h['heldout_sym'])     # chosen on TRAIN-HELDOUT only; val is never used to choose (first maximum on ties)
     say(f'PAIR_CKPT {TAG}: ' + ' | '.join(f'epoch {h["epoch"]} loss {h["train_loss"]:.4f} train-heldout symmetric {h["heldout_sym"]:.3f} val symmetric {h["val_sym"]:.3f}' for h in hist) +
         f' -> using epoch {best["epoch"]} (best train-heldout symmetric accuracy; val not used for the choice)')
     os.replace(os.path.join(OUT, f'ck_{best["step"]}.pt'), W_FINAL)
@@ -611,7 +627,7 @@ if args.stage == 'train' and V2:
     os.remove(LAST)
     tok.save_pretrained(OUT)
     json.dump(dict(args=vars(args), git=git, seed=args.seed, pair_stats=stats, pair_balance=bal, checkpoints=hist, used=best, epochs=epochs, steps=total,
-                   init=('raw ' + args.backbone) if TAG == 'SR' else args.init, head='re-initialised (normal 0.02)', torch=torch.__version__,
+                   init=('raw ' + args.backbone) if TAG == 'SR' else args.init, head='kept from the init pair model' if VALFT else 're-initialised (normal 0.02)', trained_on='val queries only (further training of the SC pair model)' if VALFT else 'split-train queries', torch=torch.__version__,
                    batching='whole queries per step, a query once per epoch'), open(os.path.join(OUT, 'manifest.json'), 'w'), indent=1, default=str)
     say(f'PAIR_TRAIN DONE {TAG} {time.strftime("%H:%M:%S")}')
     sys.exit(0)
