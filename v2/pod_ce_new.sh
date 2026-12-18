@@ -11,6 +11,7 @@
 # Env: BOOST (1 = off)  EPOCHS (2)  LR (1.5e-5)  MICRO (2 queries per forward)  ACCUM (2)  MAXLEN (1024)  TOPN_TEST (30)  SCORE_BS (64)
 # log /workspace/logs/ce_new_<TAG>.log ; lines CE_NEW_VAL <TAG> ep<e> ... ; last line "CE_NEW DONE".  Resumable.
 set -uo pipefail
+export PYTHONUNBUFFERED=1
 cd "$(dirname "$0")"
 W=${W:-/workspace}; mkdir -p $W/logs
 : "${TAG:?set TAG (name of this run)}"; : "${BACKBONE:?set BACKBONE (HF model name)}"

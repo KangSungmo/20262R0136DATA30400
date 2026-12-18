@@ -14,6 +14,7 @@
 #   mbB   answerdotai/ModernBERT-base       128  8 5e-5 2   control: bigger batch / longer training only (raw start)
 # Each arm pushes dense_probe_<arm>.npz (doc/train/test embeddings) and its model folder to the draft release pod-io.
 set -uo pipefail
+export PYTHONUNBUFFERED=1
 cd "$(dirname "$0")"
 W=${W:-/workspace}; mkdir -p $W/logs
 ARMS=${ARMS:-"mbm ctr"}

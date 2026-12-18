@@ -9,6 +9,7 @@
 # Reference, current BE (rr01) on the same rehearsal: stage 1 .6525 | plain top-50: before date .7230, after .7510 |
 # cut .7: before date .7330, after .7460 (.7450 with the fixed date code) | + lwx .7710.
 set -uo pipefail
+export PYTHONUNBUFFERED=1
 cd "$(dirname "$0")"
 W=${W:-/workspace}; mkdir -p $W/logs
 : "${ARM:?set ARM=<probe arm, e.g. mbm> or ARM=rr01}"
