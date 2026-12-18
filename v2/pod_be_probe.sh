@@ -9,6 +9,7 @@
 #   mbm   joe32140/ModernBERT-base-msmarco   32  3 3e-5 1   same backbone as now + MS MARCO retrieval training (init effect)
 #   ctr   facebook/contriever-msmarco        32  3 3e-5 1   the course's own P4 reference retriever
 #   mbmL  joe32140/ModernBERT-large-msmarco  32  3 2e-5 1   larger backbone + MS MARCO retrieval training
+#   mbL   answerdotai/ModernBERT-large       32  3 2e-5 1   control for mbmL: raw MLM start, so size and MS MARCO start are told apart
 #   mbmB  joe32140/ModernBERT-base-msmarco  128  8 5e-5 2   init + bigger batch / longer training
 #   ctrB  facebook/contriever-msmarco       128  8 5e-5 2
 #   mbB   answerdotai/ModernBERT-base       128  8 5e-5 2   control: bigger batch / longer training only (raw start)
@@ -34,6 +35,7 @@ arm() { case "$1" in
   mbm)  echo "joe32140/ModernBERT-base-msmarco 32 3 3e-5 1";;
   ctr)  echo "facebook/contriever-msmarco 32 3 3e-5 1";;
   mbmL) echo "joe32140/ModernBERT-large-msmarco 32 3 2e-5 1";;
+  mbL)  echo "answerdotai/ModernBERT-large 32 3 2e-5 1";;           # control for mbmL: same size and recipe, raw MLM start (no MS MARCO)
   mbmB) echo "joe32140/ModernBERT-base-msmarco 128 8 5e-5 2";;
   ctrB) echo "facebook/contriever-msmarco 128 8 5e-5 2";;
   mbB)  echo "answerdotai/ModernBERT-base 128 8 5e-5 2";;
