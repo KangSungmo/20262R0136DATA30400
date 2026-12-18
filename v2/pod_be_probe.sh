@@ -12,6 +12,7 @@
 #   mbmB  joe32140/ModernBERT-base-msmarco  128  8 5e-5 2   init + bigger batch / longer training
 #   ctrB  facebook/contriever-msmarco       128  8 5e-5 2
 #   mbB   answerdotai/ModernBERT-base       128  8 5e-5 2   control: bigger batch / longer training only (raw start)
+#   mbmLH / mbmLD  large MS MARCO start + pipeline hard negatives (H) / + KL to the cross-encoder scores (D); mbmH / mbmD = base size
 # Each arm pushes dense_probe_<arm>.npz (doc/train/test embeddings) and its model folder to the draft release pod-io.
 set -uo pipefail
 export PYTHONUNBUFFERED=1
@@ -40,6 +41,12 @@ arm() { case "$1" in
   ctr0)  echo "facebook/contriever-msmarco 32 0 3e-5 1";;
   mbmL0) echo "joe32140/ModernBERT-large-msmarco 32 0 2e-5 1";;
   mb0)   echo "answerdotai/ModernBERT-base 32 0 3e-5 1";;
+  # loss experiments on the large MS MARCO start (compare with mbmL): 3 hard negatives per query from the pipeline's
+  # stage-1 top-50 of each train query instead of 1 BM25 negative (H), and H + KL to the cross-encoder scores (D)
+  mbmLH) echo "joe32140/ModernBERT-large-msmarco 32 3 2e-5 3 --hard_file $O/train_cross_top50.npz";;
+  mbmLD) echo "joe32140/ModernBERT-large-msmarco 32 3 2e-5 3 --hard_file $O/train_cross_top50.npz --distill_w 1.0";;
+  mbmH)  echo "joe32140/ModernBERT-base-msmarco 32 3 3e-5 3 --hard_file $O/train_cross_top50.npz";;
+  mbmD)  echo "joe32140/ModernBERT-base-msmarco 32 3 3e-5 3 --hard_file $O/train_cross_top50.npz --distill_w 1.0";;
   *) return 1;; esac; }
 echo "pod_be_probe | arms: $ARMS | $(git log --oneline -1) | $(date)"
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader
@@ -52,11 +59,12 @@ fi
 echo "BE_PROBE_REFERENCE rr01 (current BE, raw ModernBERT-base start)"; summ $O/probe_ref_rr01.log
 for A in $ARMS; do
   SPEC=$(arm $A) || fail "unknown arm $A"
-  set -- $SPEC; M=$1; BS=$2; EP=$3; LR=$4; HN=$5
+  set -- $SPEC; M=$1; BS=$2; EP=$3; LR=$4; HN=$5; shift 5; EXTRA="$*"
   T=probe_$A
-  echo "== arm $A: $M bs $BS epochs $EP lr $LR hard $HN | $(date)"
+  echo "== arm $A: $M bs $BS epochs $EP lr $LR hard $HN $EXTRA | $(date)"
   if [ ! -f $O/dense_$T.npz ]; then
-    python dense_train.py --mode val --model $M --rr_weight 0.1 --tag $T --bs $BS --epochs $EP --lr $LR --hard_negs $HN \
+    case "$EXTRA" in *train_cross_top50*) [ -f $O/train_cross_top50.npz ] || python pod_io.py pull train_cross_top50.npz || fail "train_cross_top50.npz";; esac
+    python dense_train.py --mode val --model $M --rr_weight 0.1 --tag $T --bs $BS --epochs $EP --lr $LR --hard_negs $HN $EXTRA \
       2>&1 | grep --line-buffered -vE "^ep [0-9]+ step [0-9]*[1-9]0/" || true
     [ -f $O/dense_$T.npz ] || fail "training arm $A (no $O/dense_$T.npz)"
   fi
