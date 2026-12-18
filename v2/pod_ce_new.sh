@@ -7,7 +7,8 @@
 #   TAG=ceLm BACKBONE=joe32140/ModernBERT-large-msmarco bash pod_ce_new.sh
 #   TAG=ceL  BACKBONE=answerdotai/ModernBERT-large      bash pod_ce_new.sh
 #   TEST=1 TAG=ceLm BACKBONE=... bash pod_ce_new.sh        (after training: scores probe_inputs/test_cands_top30.npz)
-# Env: EPOCHS (2)  LR (1.5e-5)  MICRO (2 queries per forward)  ACCUM (2)  MAXLEN (1024)  TOPN_TEST (30)  SCORE_BS (64)
+#   BOOST=2 TAG=ceLm_w2 BACKBONE=... bash pod_ce_new.sh   (2x loss weight on the queries the current CE gets wrong)
+# Env: BOOST (1 = off)  EPOCHS (2)  LR (1.5e-5)  MICRO (2 queries per forward)  ACCUM (2)  MAXLEN (1024)  TOPN_TEST (30)  SCORE_BS (64)
 # log /workspace/logs/ce_new_<TAG>.log ; lines CE_NEW_VAL <TAG> ep<e> ... ; last line "CE_NEW DONE".  Resumable.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -22,10 +23,10 @@ if [ -z "${POD_INNER:-}" ]; then
   exit 0
 fi
 O=${OUT_DIR:-../v2_outputs}
-EPOCHS=${EPOCHS:-2}; LR=${LR:-1.5e-5}; MICRO=${MICRO:-2}; ACCUM=${ACCUM:-2}; MAXLEN=${MAXLEN:-1024}
+EPOCHS=${EPOCHS:-2}; LR=${LR:-1.5e-5}; BOOST=${BOOST:-1.0}; MICRO=${MICRO:-2}; ACCUM=${ACCUM:-2}; MAXLEN=${MAXLEN:-1024}
 G=13   # gold + 8 hard + 4 random
 fail() { echo "CE_NEW FAILED: $* $(date)"; exit 1; }
-echo "pod_ce_new | TAG $TAG | $BACKBONE | epochs $EPOCHS lr $LR | $(git log --oneline -1) | $(date)"
+echo "pod_ce_new | TAG $TAG | $BACKBONE | epochs $EPOCHS lr $LR boost $BOOST | $(git log --oneline -1) | $(date)"
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader
 [ -f $O/train_cross_top50.npz ] || python pod_io.py pull train_cross_top50.npz || fail "train_cross_top50.npz"
 if [ "${TEST:-0}" != 1 ]; then
@@ -34,7 +35,7 @@ if [ "${TEST:-0}" != 1 ]; then
     [ -f $VS ] && { echo "epoch $E already scored"; continue; }
     python ce_retrain.py --ckpt none --backbone $BACKBONE --tag $TAG --aspect_w 0 --lr $LR --epochs $E \
       --hard_lo 2 --hard_hi 30 --n_hard 8 --n_rand 4 --micro $MICRO --accum $ACCUM --pair_bs $((MICRO * G)) \
-      --max_len $MAXLEN --warmup_frac 0.06 --save_every 500 2>&1 | grep -vE "^step [0-9]*[^0]0/|^step [0-9]*50/" \
+      --max_len $MAXLEN --warmup_frac 0.06 --boost_w $BOOST --save_every 500 2>&1 | grep -vE "^step [0-9]*[^0]0/|^step [0-9]*50/" \
       || fail "training epoch $E"
     [ -f $O/$TAG/weights.pt ] || fail "no weights after epoch $E"
     python cross_rerank.py --cands probe_inputs/val_cands_final.npz --topn 50 --ckpt $O/$TAG/weights.pt --backbone $BACKBONE \

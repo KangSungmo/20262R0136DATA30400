@@ -46,6 +46,8 @@ p.add_argument('--aspect_w', type=float, default=0.1)
 p.add_argument('--save_every', type=int, default=300, help='AdamW steps between resumable checkpoints')
 p.add_argument('--limit', type=int, default=0, help='smoke test: only the first N queries')
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
+p.add_argument('--boost_w', type=float, default=1.0, help='loss weight of the queries the CURRENT cross-encoder gets wrong in '
+               '--train_cross (gold outside its top 10 of the list, or not in the list); 1 = off')
 p.add_argument('--warmup_frac', type=float, default=0.0, help='linear warm-up over this share of all steps (0 = constant lr, as before)')
 p.add_argument('--lr_decay', type=int, default=0, help='1: linear decay to 0 after the warm-up (for a model trained from pretrained weights)')
 args = p.parse_args()
@@ -84,6 +86,13 @@ assert z['done'].all()
 qidx, C, S = z['qidx'].astype(np.int64), z['cands'], z['scores'].astype(np.float32)
 if args.limit:
     qidx, C, S = qidx[:args.limit], C[:args.limit], S[:args.limit]
+# per-query loss weight (--boost_w): queries whose gold the current cross-encoder ranks below 10 in its own list
+_gold = np.array([ITEM_TO_IDX[train[i]['item_id']] for i in qidx])
+_isg = C == _gold[:, None]
+_grank = np.where(_isg.any(1), (S > np.where(_isg, S, -np.inf).max(1, keepdims=True)).sum(1), 10 ** 6)
+QW = np.where(_grank >= 10, args.boost_w, 1.0).astype(np.float32)
+say(f'boost_w {args.boost_w}: {(_grank >= 10).mean():.3f} of the queries are "wrong under the current cross-encoder" '
+    f'(gold not in list {(~_isg.any(1)).mean():.3f})')
 neg_path = os.path.join(run_dir, 'negs.npz')
 G = 1 + args.n_hard + args.n_rand
 if os.path.exists(neg_path):
@@ -294,10 +303,11 @@ for step in range(start_step, total_steps):
         docs = groups[rr]
         logits = rank_scores([t for t in texts for _ in range(G)], docs.ravel().tolist()).reshape(len(rr), G)
         gold_col = torch.zeros(len(rr), dtype=torch.long, device=dev)
-        rank_sum = F.cross_entropy(logits, gold_col, reduction='sum')
+        qw = torch.tensor(QW[rr], device=dev)
+        rank_sum = (F.cross_entropy(logits, gold_col, reduction='none') * qw).sum()
         bce = F.binary_cross_entropy_with_logits(logits, torch.zeros_like(logits).index_fill_(1, torch.tensor([0], device=dev), 1.0),
                                                  reduction='none')
-        pair_sum = (0.5 * (bce[:, 0] + bce[:, 1:].mean(1))).sum()
+        pair_sum = (0.5 * (bce[:, 0] + bce[:, 1:].mean(1)) * qw).sum()
         obj = (args.rank_w * rank_sum + args.pair_w * pair_sum) / len(rows)
         if args.aspect_w:
             obj = obj + args.aspect_w * torch.dot(aspect_sums(texts, targets[m:m + args.micro]), coeff)
