@@ -38,6 +38,7 @@ arm() { case "$1" in
   mbmL) echo "joe32140/ModernBERT-large-msmarco 32 3 2e-5 1";;
   mbL)  echo "answerdotai/ModernBERT-large 32 3 2e-5 1";;           # control for mbmL: same size and recipe, raw MLM start (no MS MARCO)
   mbL5) echo "answerdotai/ModernBERT-large 32 3 2e-5 1 --dlen 512";;   # mbL with the product text limit 256 -> 512 tokens (60% -> 14% of products cut)
+  mbmL5) echo "joe32140/ModernBERT-large-msmarco 32 3 2e-5 1 --dlen 512";;   # mbmL with the product text limit 512 (second start for the two-BE sum)
   mbmB) echo "joe32140/ModernBERT-base-msmarco 128 8 5e-5 2";;
   ctrB) echo "facebook/contriever-msmarco 128 8 5e-5 2";;
   mbB)  echo "answerdotai/ModernBERT-base 128 8 5e-5 2";;

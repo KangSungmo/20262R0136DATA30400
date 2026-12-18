@@ -5,6 +5,7 @@
 # on the top-20 (final = prior + 0.5 z(listwise)). Only the BE differs from the current pipeline.
 #   ARM=mbm bash pod_be_e2e.sh         (after pod_be_probe.sh trained that arm on this pod; token in env or /workspace/.gh_token)
 #   ARM=rr01 bash pod_be_e2e.sh        the current BE (needs v2_outputs/dense_val_rr01_model: pulled from the v1.0 release)
+#   ARM=mbLx ENS="mbL mbmL" bash pod_be_e2e.sh    two probe BEs as one (sum of the two cosines, be_concat.py; npz files from pod-io)
 # log /workspace/logs/be_e2e_<ARM>.log ; lines "REHEARSAL ..." and "BE_E2E_RESULT ..." ; last line "BE_E2E DONE".
 # Reference, current BE (rr01) on the same rehearsal: stage 1 .6525 | plain top-50: before date .7230, after .7510 |
 # cut .7: before date .7330, after .7460 (.7450 with the fixed date code) | + lwx .7710.
@@ -42,8 +43,34 @@ if [ "$ARM" = rr01 ]; then
     CFG=$(find $T -name config.json | head -1); [ -n "$CFG" ] || fail "no config.json in be_rr01_model.tar"
     mv "$(dirname "$CFG")" $DM && rm -rf $T $O/be_rr01_model.tar
   fi
+elif [ -n "${ENS:-}" ]; then
+  # ENS="armA armB [wa wb]": two probe BEs used as one (be_concat.py: weighted sum of the two cosines). ARM names the pair.
+  set -- $ENS; A1=$1; A2=$2; WA=${3:-0.5}; WB=${4:-0.5}
+  for a in $A1 $A2; do
+    until [ -f $O/dense_probe_$a.npz ] || python pod_io.py pull dense_probe_$a.npz; do echo "waiting for dense_probe_$a.npz in pod-io"; sleep 60; done
+  done
+  DM=$O; DD=$O/dense_probe_$ARM.npz; S1=$O/fuse_params_probe_${ARM}_stage1.json
+  Q0=$O/val_as_queries.json; [ -f $Q0 ] || python rehearse_val.py --make $Q0 || fail "val query file"
+  mkdir -p $O/pred_reh_${ARM}_cut0
+  [ -f $DD ] && [ -f $O/pred_reh_${ARM}_cut0/dense.npz ] || python be_concat.py --a $O/dense_probe_$A1.npz --b $O/dense_probe_$A2.npz --wa $WA --wb $WB \
+    --out $DD --queries $Q0 --pred_out $O/pred_reh_${ARM}_cut0/dense.npz || fail "be_concat"
+  [ -f $O/bm25_topk.npz ] || python pod_fetch_backup.py bm25_topk.npz || fail "bm25_topk.npz"
+  [ -f $S1 ] || python fuse.py --mode val --dense $DD --params $S1 > $O/probe_${ARM}_alone.log 2>&1 || { tail -5 $O/probe_${ARM}_alone.log; fail "stage-1 fusion of the pair"; }
+  echo "BE_E2E pair $A1 + $A2 ($WA/$WB) | BM25 + pair:"; grep -E "inv-softmax|^BEST|^FUNNEL" $O/probe_${ARM}_alone.log | cut -c1-330
+  python pod_io.py push $S1 $O/probe_${ARM}_alone.log || true
 else
   DM=$O/dense_probe_${ARM}_model; DD=$O/dense_probe_$ARM.npz; S1=$O/fuse_params_probe_${ARM}_stage1.json
+  if [ ! -d $DM ] && [ -f $DD ]; then      # arm trained on another pod: embeddings are enough (queries looked up by id), no model needed
+    DM=$O; Q0=$O/val_as_queries.json; [ -f $Q0 ] || python rehearse_val.py --make $Q0 || fail "val query file"
+    mkdir -p $O/pred_reh_${ARM}_cut0
+    python - <<PY || fail "dense.npz from the probe embeddings"
+import json, numpy as np
+from common import load_all
+_, train, _ = load_all(); row = {q['query_id']: i for i, q in enumerate(train)}
+d = np.load("$DD"); rows = np.array([row[q['query_id']] for q in json.load(open("$Q0"))])
+np.savez("$O/pred_reh_${ARM}_cut0/dense.npz", doc_emb=d['doc_emb'], test_emb=d['train_emb'][rows])
+PY
+  fi
 fi
 [ -d $DM ] && [ -f $DD ] && [ -f $S1 ] || fail "missing one of $DM $DD $S1 (train the arm with pod_be_probe.sh first)"
 ls $DM | head -20

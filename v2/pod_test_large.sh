@@ -51,6 +51,7 @@ push() { [ "${NO_PUSH:-0}" = 1 ] && return 0; python pod_io.py push "$@" || echo
 case "$ARM" in
   mbL)  SPEC="answerdotai/ModernBERT-large 32 3 2e-5 1";;
   mbL5) SPEC="answerdotai/ModernBERT-large 32 3 2e-5 1"; EXTRA_TRAIN="${EXTRA_TRAIN:-} --dlen 512";;   # product text limit 512 tokens
+  mbmL5) SPEC="joe32140/ModernBERT-large-msmarco 32 3 2e-5 1"; EXTRA_TRAIN="${EXTRA_TRAIN:-} --dlen 512";;
   mbmL) SPEC="joe32140/ModernBERT-large-msmarco 32 3 2e-5 1";;
   *)    SPEC="";;
 esac
