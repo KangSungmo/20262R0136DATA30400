@@ -46,6 +46,8 @@ p.add_argument('--aspect_w', type=float, default=0.1)
 p.add_argument('--save_every', type=int, default=300, help='AdamW steps between resumable checkpoints')
 p.add_argument('--limit', type=int, default=0, help='smoke test: only the first N queries')
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
+p.add_argument('--warmup_frac', type=float, default=0.0, help='linear warm-up over this share of all steps (0 = constant lr, as before)')
+p.add_argument('--lr_decay', type=int, default=0, help='1: linear decay to 0 after the warm-up (for a model trained from pretrained weights)')
 args = p.parse_args()
 set_seed(42)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -195,15 +197,24 @@ class ModernCross(nn.Module):
         return self.ranking_head(self.pooled(ids, mask)).flatten()
 
 
-backbone = AutoModel.from_config(cfg, attn_implementation='sdpa')
+FRESH = args.ckpt.lower() == 'none'   # --ckpt none: a NEW cross-encoder from the pretrained backbone weights
+if FRESH:
+    assert not args.aspect_w, '--ckpt none needs --aspect_w 0 (no trained aspect heads)'
+    backbone = AutoModel.from_pretrained(args.backbone, config=cfg, attn_implementation='sdpa')
+else:
+    backbone = AutoModel.from_config(cfg, attn_implementation='sdpa')
 backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
 model = ModernCross(backbone)
-state = torch.load(args.ckpt, map_location='cpu', weights_only=False)
-state = state.get('model_state_dict', state)
-has_aspect = any(k.startswith('aspect_heads') for k in state)
-res = model.load_state_dict(state, strict=False)
-assert not [k for k in res.missing_keys if not k.startswith('aspect_heads')], res.missing_keys
-assert not res.unexpected_keys, res.unexpected_keys
+if FRESH:
+    has_aspect = False
+    say(f'fresh cross-encoder from {args.backbone} (ranking head random)')
+else:
+    state = torch.load(args.ckpt, map_location='cpu', weights_only=False)
+    state = state.get('model_state_dict', state)
+    has_aspect = any(k.startswith('aspect_heads') for k in state)
+    res = model.load_state_dict(state, strict=False)
+    assert not [k for k in res.missing_keys if not k.startswith('aspect_heads')], res.missing_keys
+    assert not res.unexpected_keys, res.unexpected_keys
 if not has_aspect and args.aspect_w:
     raise SystemExit('checkpoint has no aspect heads: the notebook loss needs them. Pass a checkpoint with '
                      'aspect_heads.* (e.g. --aspect_ckpt from the full epoch_02.pt) or explicitly --aspect_w 0')
@@ -293,6 +304,13 @@ for step in range(start_step, total_steps):
         obj.backward()
         run['rank'] += rank_sum.item(); run['pair'] += pair_sum.item(); run['n'] += len(rr)
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    if args.warmup_frac or args.lr_decay:   # schedule is a pure function of the step, so a resume continues it exactly
+        warm = max(1, int(args.warmup_frac * total_steps))
+        f = min(1.0, (step + 1) / warm) if args.warmup_frac else 1.0
+        if args.lr_decay and step + 1 > warm:
+            f = max(0.0, (total_steps - step) / max(1, total_steps - warm))
+        for g in opt.param_groups:
+            g['lr'] = args.lr * f
     opt.step()
     done = step + 1
     if done % 50 == 0 or done == total_steps:
