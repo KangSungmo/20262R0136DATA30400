@@ -57,11 +57,14 @@ echo "pod_be_probe | arms: $ARMS | $(git log --oneline -1) | $(date)"
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader
 python pod_fetch_backup.py bm25_topk.npz dense_val_rr01.npz || fail "inputs from work-backup"
 summ() { grep -E "inv-softmax|candidate recall|^BEST|^FUNNEL" "$1" | cut -c1-330; }
-if [ ! -f $O/probe_ref_rr01.log ]; then
-  python fuse.py --mode val --dense $O/dense_val_rr01.npz --params $O/fuse_params_probe_ref_rr01.json > $O/probe_ref_rr01.log 2>&1 \
-    || { tail -5 $O/probe_ref_rr01.log; fail "reference fuse (rr01)"; }
+# NO_ENS=1: skip the rr01 reference and the "BM25 + rr01 + this BE" fusion (two CPU fusions less; the numbers are known)
+if [ "${NO_ENS:-0}" != 1 ]; then
+  if [ ! -f $O/probe_ref_rr01.log ]; then
+    python fuse.py --mode val --dense $O/dense_val_rr01.npz --params $O/fuse_params_probe_ref_rr01.json > $O/probe_ref_rr01.log 2>&1 \
+      || { tail -5 $O/probe_ref_rr01.log; fail "reference fuse (rr01)"; }
+  fi
+  echo "BE_PROBE_REFERENCE rr01 (current BE, raw ModernBERT-base start)"; summ $O/probe_ref_rr01.log
 fi
-echo "BE_PROBE_REFERENCE rr01 (current BE, raw ModernBERT-base start)"; summ $O/probe_ref_rr01.log
 for A in $ARMS; do
   SPEC=$(arm $A) || fail "unknown arm $A"
   set -- $SPEC; M=$1; BS=$2; EP=$3; LR=$4; HN=$5; shift 5; EXTRA="$*"
@@ -72,14 +75,17 @@ for A in $ARMS; do
     python dense_train.py --mode val --model $M --rr_weight 0.1 --tag $T --bs $BS --epochs $EP --lr $LR --hard_negs $HN $EXTRA \
       2>&1 | grep --line-buffered -vE "^ep [0-9]+ step [0-9]*[1-9]0/" || true
     [ -f $O/dense_$T.npz ] || fail "training arm $A (no $O/dense_$T.npz)"
+    python pod_io.py push $O/dense_$T.npz || echo "WARNING: early push of the embeddings of $A failed"   # other pods wait for this file
   fi
   python fuse.py --mode val --dense $O/dense_$T.npz --params $O/fuse_params_${T}_stage1.json > $O/${T}_alone.log 2>&1 \
     || { tail -5 $O/${T}_alone.log; fail "fuse alone $A"; }
-  python fuse.py --mode val --dense $O/dense_val_rr01.npz $O/dense_$T.npz --params $O/fuse_params_${T}_ens.json > $O/${T}_ens.log 2>&1 \
-    || { tail -5 $O/${T}_ens.log; fail "fuse ensemble $A"; }
   echo "BE_PROBE_RESULT $A ($M) | BM25 + this BE:"; summ $O/${T}_alone.log
-  echo "BE_PROBE_RESULT $A | BM25 + rr01 + this BE:"; summ $O/${T}_ens.log
-  python pod_io.py push $O/dense_$T.npz $O/${T}_alone.log $O/${T}_ens.log || fail "push embeddings $A"
+  if [ "${NO_ENS:-0}" != 1 ]; then
+    python fuse.py --mode val --dense $O/dense_val_rr01.npz $O/dense_$T.npz --params $O/fuse_params_${T}_ens.json > $O/${T}_ens.log 2>&1 \
+      || { tail -5 $O/${T}_ens.log; fail "fuse ensemble $A"; }
+    echo "BE_PROBE_RESULT $A | BM25 + rr01 + this BE:"; summ $O/${T}_ens.log
+  fi
+  python pod_io.py push $O/dense_$T.npz $O/${T}_alone.log $(ls $O/${T}_ens.log 2> /dev/null) || fail "push embeddings $A"
   python pod_io.py push $O/dense_${T}_model/* || echo "WARNING: model folder of $A not pushed (embeddings are)"
   echo "== arm $A done | $(date)"
 done

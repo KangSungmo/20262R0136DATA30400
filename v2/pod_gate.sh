@@ -4,7 +4,9 @@
 # For comparison the same log also holds the old way (ce_end.py: lwx + CE inside the old top-20).
 #   ARM=mbL CE="ceL:joe32140/ModernBERT-large-msmarco" bash pod_gate.sh
 #   CE_SCORES=<npz>   reuse scores of that CE on (most of) the 50 candidates instead of scoring them here
-#   GW="0.75"         gate weights to try (each costs two listwise runs of ~4.5 min: share held and raw)
+#   GW="0.75"         gate weights to try (one listwise run of ~4.5 min per weight and per GMS entry)
+#   GMS="0"           0 = raw gate (default; the top-20 share of train products moves by < 0.2pt, and the eval holds the
+#                     top-10 share anyway), 1 = hold the top-20 share at the gate too; "1 0" runs both
 #   WAIT_CE_NEW=1     first wait until pod_ce_new.sh of the same tag has ended
 # Needs pred_reh_<ARM>_cut07/{era_dump,lwx_scores,e2e_gold}.npz (pod_be_e2e.sh; pulled from pod-io if missing).
 # log /workspace/logs/gate_<ARM>_<tag>.log ; lines CE_GATE_EVAL / CE_END_VAL ; last line "GATE DONE". Val only.
@@ -41,6 +43,8 @@ Q=$O/val_as_queries.json
 [ -f $Q ] || python rehearse_val.py --make $Q || fail "val query file"
 [ -f $O/lw_lwx/weights.pt ] || python pod_io.py pull lw_lwx/weights.pt || fail "lwx weights"
 SC=${CE_SCORES:-$B/${TAG}_top50_scores.npz}
+[ -f $SC ] || python pod_io.py pull ${SC#$O/} > /dev/null 2>&1 || true      # scored earlier (another pod / last night)?
+[ -f $SC ] && echo "new-CE scores: $SC (reused)"
 if [ ! -f $SC ]; then
   CK=$O/$TAG/weights.pt
   [ -f $CK ] || python pod_io.py pull $TAG/weights.pt || fail "no weights $CK"
@@ -56,7 +60,7 @@ for MS in 1 0; do
     | grep -E "^CE_END_VAL|share matched" || fail "ce_end"
 done
 for GWT in ${GW:-0.75}; do
-  for MS in 1 0; do
+  for MS in ${GMS:-0}; do
     N=gate_${TAG}_w${GWT}_m$MS
     echo "-- gate weight $GWT, $([ $MS = 1 ] && echo 'train-product share of the top-20 held' || echo 'raw') $(date)"
     python ce_gate.py gate --dump $B/era_dump.npz --ce $SC --w $GWT --match_share $MS --out $B/$N.npz | grep -E "^CE_GATE" || fail "gate"
