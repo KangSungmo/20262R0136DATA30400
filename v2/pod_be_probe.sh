@@ -17,6 +17,7 @@ set -uo pipefail
 export PYTHONUNBUFFERED=1
 cd "$(dirname "$0")"
 W=${W:-/workspace}; mkdir -p $W/logs
+[ -n "${GH_TOKEN:-}" ] || export GH_TOKEN=$(cat $W/.gh_token 2>/dev/null || true)
 ARMS=${ARMS:-"mbm ctr"}
 LOG=$W/logs/be_probe_$(echo $ARMS | cut -d' ' -f1).log
 if [ -z "${POD_INNER:-}" ]; then
@@ -35,6 +36,10 @@ arm() { case "$1" in
   mbmB) echo "joe32140/ModernBERT-base-msmarco 128 8 5e-5 2";;
   ctrB) echo "facebook/contriever-msmarco 128 8 5e-5 2";;
   mbB)  echo "answerdotai/ModernBERT-base 128 8 5e-5 2";;
+  mbm0)  echo "joe32140/ModernBERT-base-msmarco 32 0 3e-5 1";;      # epoch 0: the checkpoint as it is, no training on our data
+  ctr0)  echo "facebook/contriever-msmarco 32 0 3e-5 1";;
+  mbmL0) echo "joe32140/ModernBERT-large-msmarco 32 0 2e-5 1";;
+  mb0)   echo "answerdotai/ModernBERT-base 32 0 3e-5 1";;
   *) return 1;; esac; }
 echo "pod_be_probe | arms: $ARMS | $(git log --oneline -1) | $(date)"
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader
@@ -52,7 +57,7 @@ for A in $ARMS; do
   echo "== arm $A: $M bs $BS epochs $EP lr $LR hard $HN | $(date)"
   if [ ! -f $O/dense_$T.npz ]; then
     python dense_train.py --mode val --model $M --rr_weight 0.1 --tag $T --bs $BS --epochs $EP --lr $LR --hard_negs $HN \
-      2>&1 | grep -vE "^ep [0-9]+ step [0-9]*[1-9]0/" || true
+      2>&1 | grep --line-buffered -vE "^ep [0-9]+ step [0-9]*[1-9]0/" || true
     [ -f $O/dense_$T.npz ] || fail "training arm $A (no $O/dense_$T.npz)"
   fi
   python fuse.py --mode val --dense $O/dense_$T.npz --params $O/fuse_params_${T}_stage1.json > $O/${T}_alone.log 2>&1 \

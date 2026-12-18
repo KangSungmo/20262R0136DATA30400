@@ -23,8 +23,8 @@ if [ -z "${POD_INNER:-}" ]; then
   sleep 1; echo "started (pid $!), log: $LOG"; echo "watch: tail -f $LOG     (done = BE_E2E DONE)"
   exit 0
 fi
-[ -f $W/pod_env.sh ] && . $W/pod_env.sh
-V2=$(pwd); R=$(cd .. && pwd); O=$(cd ../v2_outputs && pwd); P=$W/pred
+V2=$(pwd); [ -f $W/pod_env.sh ] && . $W/pod_env.sh; cd $V2      # pod_env.sh changes directory: come back to this checkout
+R=$(cd .. && pwd); O=${OUT_DIR:-$(cd ../v2_outputs && pwd)}; export OUT_DIR=$O; P=$W/pred
 fail() { echo "BE_E2E FAILED: $* $(date)"; exit 1; }
 echo "pod_be_e2e | arm $ARM | $(git log --oneline -1) | $(date)"
 if [ ! -d $P/v2 ]; then

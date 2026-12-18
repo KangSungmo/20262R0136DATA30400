@@ -46,6 +46,9 @@ p.add_argument('--aspect_w', type=float, default=0.1)
 p.add_argument('--save_every', type=int, default=300, help='AdamW steps between resumable checkpoints')
 p.add_argument('--limit', type=int, default=0, help='smoke test: only the first N queries')
 p.add_argument('--backbone', default='answerdotai/ModernBERT-base')
+p.add_argument('--gold_scores', default='', help='npz of cross_rerank.py (the CURRENT cross-encoder) on the file written by '
+               'ce_gold_cands.py: [gold, list top-1] of the queries whose gold is not in the train list. With it those queries get '
+               'their true rank among list + gold; without it they are never counted as wrong (weight 1)')
 p.add_argument('--boost_w', type=float, default=1.0, help='loss weight of the queries the CURRENT cross-encoder gets wrong in '
                '--train_cross (gold outside its top 10 of the list, or not in the list); 1 = off')
 p.add_argument('--warmup_frac', type=float, default=0.0, help='linear warm-up over this share of all steps (0 = constant lr, as before)')
@@ -89,10 +92,32 @@ if args.limit:
 # per-query loss weight (--boost_w): queries whose gold the current cross-encoder ranks below 10 in its own list
 _gold = np.array([ITEM_TO_IDX[train[i]['item_id']] for i in qidx])
 _isg = C == _gold[:, None]
-_grank = np.where(_isg.any(1), (S > np.where(_isg, S, -np.inf).max(1, keepdims=True)).sum(1), 10 ** 6)
-QW = np.where(_grank >= 10, args.boost_w, 1.0).astype(np.float32)
-say(f'boost_w {args.boost_w}: {(_grank >= 10).mean():.3f} of the queries are "wrong under the current cross-encoder" '
-    f'(gold not in list {(~_isg.any(1)).mean():.3f})')
+_grank = np.where(_isg.any(1), (S > np.where(_isg, S, -np.inf).max(1, keepdims=True)).sum(1), -1)   # candidates above the gold
+_miss = ~_isg.any(1)
+if args.gold_scores:
+    gs = np.load(args.gold_scores)
+    row_of = {int(q): r for r, q in enumerate(qidx)}
+    top1_s, top1_c = S.max(1), C[np.arange(len(C)), S.argmax(1)]
+    n_set, dif = 0, []
+    for q, cc, sc in zip(gs['qidx'], gs['cands'], gs['scores']):
+        r = row_of.get(int(q))
+        if r is None or not _miss[r]:
+            continue
+        assert cc[0] == _gold[r], 'gold_scores file does not hold the gold in column 0'
+        if cc[1] == top1_c[r]:
+            dif.append(abs(float(sc[1]) - float(top1_s[r])))     # same pair scored twice: must agree
+        _grank[r] = int((S[r] > sc[0]).sum()); n_set += 1
+    say(f'gold not in the list: {int(_miss.sum())} queries, rank among list + gold set for {n_set} from {args.gold_scores} | '
+        f're-scored list top-1 differs from the stored score by median {np.median(dif) if dif else float("nan"):.4f} '
+        f'max {max(dif) if dif else float("nan"):.4f} ({len(dif)} pairs) | of them wrong (11th or lower) '
+        f'{float((_grank[_miss] >= 10).mean()) if _miss.any() else 0:.3f}')
+    assert not dif or np.median(dif) < 0.05, 'gold_scores were not made by the cross-encoder that made --train_cross'
+_wrong = _grank >= 10
+QW = np.where(_wrong, args.boost_w, 1.0).astype(np.float32)
+QW = QW / QW.mean()                      # mean weight 1 over the data: the weighted run has the same overall step size
+say(f'boost_w {args.boost_w}: {_wrong.mean():.3f} of the queries are "wrong under the current cross-encoder" (gold 11th or lower; '
+    f'gold not in list {_miss.mean():.3f}, counted as wrong {float((_wrong & _miss).mean()):.3f}) | weights after normalisation: '
+    f'wrong {QW.max():.3f}, others {QW.min():.3f}')
 neg_path = os.path.join(run_dir, 'negs.npz')
 G = 1 + args.n_hard + args.n_rand
 if os.path.exists(neg_path):
@@ -129,6 +154,9 @@ else:
         n_traingold += sum(d in train_gold_items for d in hard[:args.n_hard])
         groups[r] = [gold] + [int(d) for d in hard]
     np.savez(neg_path, qidx=qidx, groups=groups)
+    _cnt = np.bincount(groups[:, 1:1 + args.n_hard].ravel(), minlength=len(ITEM_IDS))
+    say(f'hard-negative exposure: {int((_cnt > 0).sum())} distinct products | per product max {_cnt.max()}, 99.9th pct '
+        f'{np.percentile(_cnt[_cnt > 0], 99.9):.0f}, median {np.median(_cnt[_cnt > 0]):.0f} | top-5 counts {sorted(_cnt.tolist())[-5:]}')
     say(f'negatives: {len(qidx)} queries x ({args.n_hard} hard CE ranks {args.hard_lo}-{args.hard_hi} + {args.n_rand} random)'
         f' | near-duplicates dropped {n_dup} | filled from lower ranks {n_short} | hard negs that are train gold items '
         f'{n_traingold / max(1, len(qidx) * args.n_hard):.3f} | saved {neg_path}')

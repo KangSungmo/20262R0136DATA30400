@@ -8,6 +8,7 @@
 #   TAG=ceL  BACKBONE=answerdotai/ModernBERT-large      bash pod_ce_new.sh
 #   TEST=1 TAG=ceLm BACKBONE=... bash pod_ce_new.sh        (after training: scores probe_inputs/test_cands_top30.npz)
 #   BOOST=2 TAG=ceLm_w2 BACKBONE=... bash pod_ce_new.sh   (2x loss weight on the queries the current CE gets wrong)
+# Negatives: 8 from the current CE's ranks 1-30 (gold and near-duplicate titles removed) + 4 random.
 # Env: BOOST (1 = off)  EPOCHS (2)  LR (1.5e-5)  MICRO (2 queries per forward)  ACCUM (2)  MAXLEN (1024)  TOPN_TEST (30)  SCORE_BS (64)
 # log /workspace/logs/ce_new_<TAG>.log ; lines CE_NEW_VAL <TAG> ep<e> ... ; last line "CE_NEW DONE".  Resumable.
 set -uo pipefail
@@ -31,13 +32,22 @@ echo "pod_ce_new | TAG $TAG | $BACKBONE | epochs $EPOCHS lr $LR boost $BOOST | $
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader
 [ -f $O/train_cross_top50.npz ] || python pod_io.py pull train_cross_top50.npz || fail "train_cross_top50.npz"
 if [ "${TEST:-0}" != 1 ]; then
+  # true rank of the golds the retriever missed, under the CURRENT cross-encoder (used only by the weighted run, made in both)
+  GS=$O/ce0_gold_scores.npz
+  if [ ! -f $GS ]; then
+    [ -f $O/cross_epoch02_weights.pt ] || python pod_fetch_backup.py cross_epoch02_weights.pt || fail "current cross-encoder weights"
+    python ce_gold_cands.py --out $O/ce0_gold_cands.npz || fail "gold candidate file"
+    python cross_rerank.py --cands $O/ce0_gold_cands.npz --topn 2 --ckpt $O/cross_epoch02_weights.pt --max_len 1024 --bs 64 \
+      --out $GS 2>&1 | tail -2
+    [ -f $GS ] || fail "scoring the missed golds with the current cross-encoder"
+  fi
   for E in $(seq 1 $EPOCHS); do
     VS=$O/${TAG}_val_scores_ep$E.npz
     [ -f $VS ] && { echo "epoch $E already scored"; continue; }
     python ce_retrain.py --ckpt none --backbone $BACKBONE --tag $TAG --aspect_w 0 --lr $LR --epochs $E \
-      --hard_lo 2 --hard_hi 30 --n_hard 8 --n_rand 4 --micro $MICRO --accum $ACCUM --pair_bs $((MICRO * G)) \
-      --max_len $MAXLEN --warmup_frac 0.06 --boost_w $BOOST --save_every 500 2>&1 | grep -vE "^step [0-9]*[^0]0/|^step [0-9]*50/" \
-      || fail "training epoch $E"
+      --hard_lo 1 --hard_hi 30 --n_hard 8 --n_rand 4 --micro $MICRO --accum $ACCUM --pair_bs $((MICRO * G)) \
+      --max_len $MAXLEN --warmup_frac 0.06 --boost_w $BOOST --gold_scores $GS --save_every 500 2>&1 \
+      | grep --line-buffered -vE "^step [0-9]*[^0]0/|^step [0-9]*50/" || fail "training epoch $E"
     [ -f $O/$TAG/weights.pt ] || fail "no weights after epoch $E"
     python cross_rerank.py --cands probe_inputs/val_cands_final.npz --topn 50 --ckpt $O/$TAG/weights.pt --backbone $BACKBONE \
       --max_len $MAXLEN --bs ${SCORE_BS:-64} --out $VS 2>&1 | tail -3 || fail "val scoring epoch $E"

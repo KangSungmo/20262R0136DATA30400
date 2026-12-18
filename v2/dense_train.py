@@ -106,6 +106,7 @@ steps = args.epochs * math.ceil(len(pairs) / args.bs)
 sched = torch.optim.lr_scheduler.LambdaLR(
     opt, lambda s: min(1.0, s / max(1, int(0.06 * steps))) * max(0.0, (steps - s) / max(1, steps - int(0.06 * steps))))
 step, rr_run, start_ep = 0, 0.0, 0
+run = 0.0   # --epochs 0: the pretrained checkpoint is saved and encoded as it is
 # Full training state (weights + AdamW moments + LR schedule + RNG) saved after every epoch,
 # so a crashed/stopped run resumes exactly where it was.
 state_path = os.path.join(OUT_DIR, f'dense_{tag}_state.pt')
