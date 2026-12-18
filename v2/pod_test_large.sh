@@ -50,6 +50,7 @@ has() { case "$STAGES" in *" $1 "*) return 0;; *) return 1;; esac; }
 push() { [ "${NO_PUSH:-0}" = 1 ] && return 0; python pod_io.py push "$@" || echo "WARNING: push failed: $*"; }
 case "$ARM" in
   mbL)  SPEC="answerdotai/ModernBERT-large 32 3 2e-5 1";;
+  mbL5) SPEC="answerdotai/ModernBERT-large 32 3 2e-5 1"; EXTRA_TRAIN="${EXTRA_TRAIN:-} --dlen 512";;   # product text limit 512 tokens
   mbmL) SPEC="joe32140/ModernBERT-large-msmarco 32 3 2e-5 1";;
   *)    SPEC="";;
 esac
