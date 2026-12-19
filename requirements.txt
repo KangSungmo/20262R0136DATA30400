@@ -2,9 +2,9 @@
 # torch is NOT pinned here: use the CUDA build that matches your driver (SageMaker's pytorch env ships one).
 torch>=2.1                # tested: 2.10.0+cu128
 transformers>=4.48        # ModernBERT needs >= 4.48; v2 runs used 5.20.2, the CE notebook 4.x
-numpy>=1.24               # tested: 2.2.6
-scipy>=1.10               # tested: 1.15.2
-scikit-learn>=1.3         # tested: 1.7.2; era model (TF-IDF ridge) in era_rerank.py
+numpy==2.2.6              # pinned: CPU steps (fusion, era ridge) differ slightly across numpy/scipy builds
+scipy==1.15.2
+scikit-learn==1.7.2       # era model (TF-IDF ridge) in era_rerank.py
 bm25s>=0.2                # tested: 0.3.17
 PyStemmer>=2.2
 # only for the legacy notebooks (ColBERT / CE training, GPT aspect extraction):

@@ -83,6 +83,11 @@ Notes for a new query file:
 
 Seeds are fixed (`common.set_seed(42)`, split seed 42). GPU kernels are not bit-deterministic, so retrained
 weights differ slightly from the released ones; expect validation R@10 within about ±0.5 pt.
+
+**Inference determinism.** With the released weights, results are identical only in the same environment
+(pinned numpy/scipy/scikit-learn in `requirements.txt`, the env `job.sh` selects on SageMaker). Another
+numpy/scipy build changes the CPU fusion and era steps slightly: on the Kaggle test file, numpy 1.26.4 vs
+2.2.6 changed the top-10 set of 28.5% of queries (9.7 of 10 items shared) while the score moved by 0.0001.
 Run from `v2/` (or through `job.sh`). Every training script saves weights + tokenizer + a manifest.
 
 | # | command | output | GPU time |
