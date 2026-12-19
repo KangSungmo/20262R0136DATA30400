@@ -1,5 +1,9 @@
 # v2 pipeline: BM25 + dense bi-encoder + ModernBERT cross-encoder, with assignment-aware post-processing
 
+> **This file describes the first version of the v2 pipeline.** The submitted system is described in
+> [REPRODUCE.md](../REPRODUCE.md), section F. One thing below is no longer done: train products are NOT dropped
+> (about half of the test answers are train products); their train reviews are used as a feature instead.
+
 ```
 reviews ×5 ─┬─ BM25 (bm25s, title×2+store+features+description) ──┐
             └─ fine-tuned ModernBERT bi-encoder (InfoNCE, both directions) ─┤

@@ -16,12 +16,16 @@
 #   lwx      lwx on the top-20 -> submission_<ARM>_lwx.csv                      (large BE, otherwise the current recipe)
 #   ce       every CE in CE_END scores the top-20 -> submission_<ARM>_lwx_<tag>_matched.csv (train-product share of the
 #            top-10 held, see ce_end.py) and ..._raw.csv
-# Code: predict.sh, fuse.py and era_rerank.py are taken from branch claude/project-thread-2gdjz7 (worktree /workspace/pred),
-# exactly as in the val run of the same pipeline (pod_be_e2e.sh); the listwise and CE-at-the-end steps are from this branch.
+# Code: everything runs from this checkout. (Until 12-19 predict.sh, fuse.py and era_rerank.py were taken from a second worktree of
+# branch claude/project-thread-2gdjz7; that branch is merged here and the three files are byte-identical to the ones the final
+# test run used. PRED_TREE=<other checkout> still selects another tree for these three files.)
+# Outside a rented pod: W=<work folder for logs> NO_PUSH=1 (no GitHub token needed), weights from `bash fetch_final.sh`.
 # Arms: mbL = answerdotai/ModernBERT-large (raw start; val stage 1 .725, whole pipeline .7925)
 #       mbmL = joe32140/ModernBERT-large-msmarco (val stage 1 .7295, whole pipeline .7885)
 #       mbL5 / mbmL5 = the same two with the product text limit 512 tokens
 # Env: QUERIES_FILE (default test_queries.json)  W_CE (1.0)  NO_PUSH=1 (no upload)  FORCE=1 (start although a GPU job runs)
+#      ENCODE_QUERIES=1  with a NEW query file: its queries are encoded by the saved BE(s) (v2_outputs/dense_full_<arm>_model);
+#                        without it the stored embeddings of test_queries.json are used (the first rows, for a shorter file)
 #      BE_SPEC="model bs epochs lr hard_negs" + EXTRA_TRAIN + BACKBONE (cross-encoder backbone) are for smoke tests only.
 #
 # Added 12-19 (all optional; without them the script does what it did before):
@@ -72,7 +76,7 @@ V2=$(pwd); [ -f $W/pod_env.sh ] && . $W/pod_env.sh; cd $V2      # pod_env.sh cha
 R=$(cd .. && pwd); O=${OUT_DIR:-$(cd ../v2_outputs && pwd)}; export OUT_DIR=$O
 Q=${QUERIES_FILE:-$R/test_queries.json}
 STAGES=" ${STAGES:-be predict seen lwx ce} "
-T=full_$ARM; P=$O/pred_test_$ARM; PRD=${PRED_TREE:-$W/pred}; S1=$O/fuse_params_probe_${ARM}_stage1.json; CE0=$O/cross_epoch02_weights.pt
+T=full_$ARM; P=$O/pred_test_$ARM; PRD=${PRED_TREE:-$R}; S1=$O/fuse_params_probe_${ARM}_stage1.json; CE0=$O/cross_epoch02_weights.pt
 fail() { echo "TEST_LARGE FAILED: $* $(date)"; exit 1; }
 has() { case "$STAGES" in *" $1 "*) return 0;; *) return 1;; esac; }
 push() { [ "${NO_PUSH:-0}" = 1 ] && return 0; python pod_io.py push "$@" || echo "WARNING: push failed: $*"; }
@@ -98,7 +102,7 @@ command -v nvidia-smi > /dev/null && nvidia-smi --query-gpu=name,memory.used,mem
 df -h $O | tail -1
 mkdir -p $P
 if [ "$ROLE" = main ]; then
-  if [ ! -d $PRD/v2 ]; then
+  if [ ! -d $PRD/v2 ]; then                       # only with PRED_TREE=<folder that does not exist yet>
     git -C $R fetch -q origin claude/project-thread-2gdjz7 && git -C $R worktree add -f --detach $PRD FETCH_HEAD > /dev/null || fail "worktree of the predict.sh branch"
   fi
   echo "pipeline code (predict.sh, fuse.py, era_rerank.py): $(git -C $PRD log --oneline -1)"
@@ -151,7 +155,7 @@ score_sharded() {
 [ -f $CE0 ] || python pod_fetch_backup.py cross_epoch02_weights.pt || fail "cross-encoder epoch_02 weights"
 if [ "$ROLE" = main ]; then
   [ -f $O/fuse_params_final.json ] || cp params/fuse_params_final.json $O/ || fail "final fusion weights"
-  [ -f $S1 ] || python pod_io.py pull fuse_params_probe_${ARM}_stage1.json || fail "stage-1 fusion weights of arm $ARM (made on val by pod_be_probe.sh / pod_be_e2e.sh)"
+  [ -f $S1 ] || cp params/fuse_params_probe_${ARM}_stage1.json $O/ 2> /dev/null || python pod_io.py pull fuse_params_probe_${ARM}_stage1.json || fail "stage-1 fusion weights of arm $ARM (made on val by pod_be_probe.sh / pod_be_e2e.sh)"
   if has lwx || { has gate && [ "${GATE_LWX:-0}" = 1 ]; }; then [ -f $O/lw_lwx/weights.pt ] || python pod_io.py pull lw_lwx/weights.pt || fail "lwx weights"; fi
 fi
 if has gate; then
@@ -205,9 +209,24 @@ python - <<PY || fail "the BE file does not fit the query file"
 import json, numpy as np
 d = np.load("$O/dense_$T.npz"); n = len(json.load(open("$Q")))
 print('BE file:', {k: d[k].shape for k in d.files}, '| queries', n)
-assert d['test_emb'].shape[0] >= n and d['train_emb'].shape[0] == 20000 and d['doc_emb'].shape[0] == 50000
+assert ("${ENCODE_QUERIES:-0}" == "1" or d['test_emb'].shape[0] >= n) and d['train_emb'].shape[0] == 20000 and d['doc_emb'].shape[0] == 50000
 PY
-# the embeddings written at the end of the training are used for every step (as with the current best file)
+if [ "${ENCODE_QUERIES:-0}" = 1 ] && [ ! -e $P/dense.npz ]; then
+  # a NEW query file: the saved BE(s) encode its queries here (dense_encode.py; catalog embeddings from the stored files)
+  for m in $MEMBERS; do
+    [ -d $O/dense_full_${m}_model ] || fail "ENCODE_QUERIES=1 needs the saved BE $O/dense_full_${m}_model"
+    [ -f $P/dense_$m.npz ] || QUERIES=$Q python dense_encode.py --model_dir $O/dense_full_${m}_model --doc_from $O/dense_full_$m.npz \
+      --out $P/dense_$m.npz 2>&1 | grep -vE "it/s\]|s/it\]|^\s*$" || true
+    [ -f $P/dense_$m.npz ] || fail "query embeddings of the BE $m"
+  done
+  if [ -n "${ENS:-}" ]; then
+    set -- $MEMBERS
+    python be_concat.py --a $P/dense_$1.npz --b $P/dense_$2.npz --wa $WA --wb $WB --out $P/dense.npz || fail "be_concat (query file)"
+  else
+    mv $P/dense_$MEMBERS.npz $P/dense.npz
+  fi
+fi
+# otherwise the embeddings written at the end of the training are used for every step (as with the submitted file)
 [ -e $P/dense.npz ] || ln -s $O/dense_$T.npz $P/dense.npz
 fi
 

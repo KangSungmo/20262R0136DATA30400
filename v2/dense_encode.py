@@ -4,7 +4,7 @@ No training. Same text building as dense_train.py: query = five reviews with a f
   python dense_encode.py --model_dir ../v2_outputs/dense_val_rr01_model --doc_from ../v2_outputs/dense_val_rr01.npz \
       --out $OUT_DIR/dense.npz           (queries = QUERIES env or test_queries.json)
 --doc_from: reuse doc_emb of an npz made by the SAME model (skips encoding 50k products). Without it the catalog is encoded.
-Output npz: doc_emb, test_emb (the keys fuse.py --mode test reads).
+Output npz: doc_emb, test_emb (the keys fuse.py --mode test reads) + train_emb when --doc_from has it.
 """
 import argparse, os
 import numpy as np, torch, torch.nn.functional as F
@@ -68,14 +68,18 @@ def encode_all(texts, maxlen, bs):
 if args.limit:
     test = test[:args.limit]
 te_emb = encode_all([build_query(review_texts(q)) for q in test], args.qlen, 64)
+extra = {}
 if args.doc_from:
-    doc_emb = np.load(args.doc_from)['doc_emb']
+    _d = np.load(args.doc_from)
+    doc_emb = _d['doc_emb']
     assert doc_emb.shape == (len(cat), te_emb.shape[1]), (doc_emb.shape, te_emb.shape)
-    print('doc_emb reused from', args.doc_from)
+    if 'train_emb' in _d.files:      # the train-query embeddings (the seen-review step of fuse.py --known reads them)
+        extra['train_emb'] = _d['train_emb']
+    print('doc_emb reused from', args.doc_from, '| also copied:', list(extra))
 else:
     docs = ['product: ' + doc_text_dense(c) for c in cat]
     doc_emb = encode_all(docs[:args.limit] if args.limit else docs, args.dlen, 128)
-np.savez(args.out, doc_emb=doc_emb, test_emb=te_emb)
+np.savez(args.out, doc_emb=doc_emb, test_emb=te_emb, **extra)
 print('saved', args.out, 'queries', te_emb.shape, 'docs', doc_emb.shape)
 save_manifest(os.path.basename(args.out).replace('.npz', ''), args, n_queries=len(test))
 print('DENSE_ENCODE DONE')

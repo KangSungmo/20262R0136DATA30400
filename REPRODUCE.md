@@ -1,11 +1,139 @@
 # Reproducing the submission
 
-> **Draft status.** Items marked **[PENDING]** depend on things still open (weight upload, final fusion
-> parameters). Remove this note when they are filled in.
-
 Task: for each query (5 reviews of one product) rank the 50,000 catalog products; metric Recall@10.
-All code for the final system is in `v2/`. The notebooks in the repository root are the earlier ColBERT
-experiments; one of them trained the cross-encoder checkpoint the final system still uses (section 4).
+All code is in `v2/`. The notebooks in the repository root are the earlier ColBERT experiments; one of them
+trained the base cross-encoder checkpoint the final system still uses (section 4).
+
+**The submitted system is described in section F (Kaggle public 0.88306).** Sections 0-6 describe the base
+pipeline (BM25 + base bi-encoder + base cross-encoder, Kaggle public 0.84751). Its code (`predict.sh`, `fuse.py`,
+`era_rerank.py`), its base cross-encoder and its GPT-4o mini usage are still part of the final system; items marked
+**[PENDING]** in sections 0-6 concern only that earlier base system.
+
+## F. Final system (submitted file, Kaggle public 0.88306)
+
+### F0. Stages
+
+| # | Stage | What | Code |
+|---|---|---|---|
+| 1 | Candidates | BM25 + two bi-encoders (BE) used as one (0.5 / 0.5 mix of the two cosines), inverted softmax, top 100 | `bm25_retrieve.py`, `dense_train.py`, `be_concat.py`, `fuse.py` |
+| 2 | Date-aware cut | 100 -> 50 candidates | `era_rerank.py` (inside `predict.sh`) |
+| 3 | Base cross-encoder (CE) | ModernBERT-base `epoch_02` (section 4a) scores the 50 | `cross_rerank.py` |
+| 4 | Fusion, seen-review feature, date step | final fusion, BM25 review<->train-review feature (weight 0.2), date step (median + calibrated scale) -> "prior" | `fuse.py`, `rev_retrieve.py`, `era_rerank.py` |
+| 5 | Large CE over all 50 | prior + 1.0 * sd50(prior) * z50(CE); ModernBERT-large, input = 5 reviews + product, 1,024 tokens. Pairs whose review side is truncated are scored a second time with the reviews in reverse order and the two scores are averaged | `ce_gate.py`, `ce_tta.py`, `cross_rerank.py` |
+| 6 | Large listwise reranker on the top-20 | + 1.0 * z20(listwise); ModernBERT-large, 5 reviews (192 tokens each) + 20 candidates (256 tokens each) in one sequence | `listwise_rerank.py` |
+| 7 | Share matching ("matched") | one constant is added to the products that have train reviews, inside the top-20, so that their share of the top-10 equals their share in the stage-4 ranking. Label-free. Reason: the validation answers are never train products, so validation cannot see that a text-only CE pushes train products down | `ce_gate.py final`, `time_profile.py` |
+| 8 | Review-time profile step | a ridge model predicts, from catalog text, when a product is reviewed; products WITHOUT train reviews inside the top-20 get + 0.30 * (time score - date term) and are re-sorted among themselves; products with train reviews keep product and slot | `time_profile.py` |
+
+One driver runs all of it: `v2/pod_test_large.sh` (stages `be predict seen gate lwl time`; a finished stage is skipped,
+so a stopped run continues where it was).
+
+### F1. Files
+
+| Item | Where | Size |
+|---|---|---|
+| BE 1 `mbL5` (from `answerdotai/ModernBERT-large`): weights and embeddings | release `v1.0`: `dense_full_mbL5_model__*`, `dense_full_mbL5.npz` | 1.6 GB + 0.2 GB |
+| BE 2 `mbmL5` (from `joe32140/ModernBERT-large-msmarco`): weights and embeddings | release `v1.0`: `dense_full_mbmL5_model__*`, `dense_full_mbmL5.npz` | 1.6 GB + 0.2 GB |
+| Base CE `epoch_02` | release `v1.0`: `ce_epoch02.pt` | 0.6 GB |
+| Large CE `ceLr` (from `answerdotai/ModernBERT-large`) | release `v1.0`: `ceLr__weights.pt` | 1.6 GB |
+| Large listwise reranker `lwLn` (initialised from `ceLr`) | release `v1.0`: `lw_lwLn__weights.pt` | 1.6 GB |
+| Base-CE scores of the train candidates (read by `listwise_rerank.py`), BM25 lists of the train queries | release `v1.0`: `train_cross_top50.npz`, `bm25_topk.npz` | 0.1 GB |
+| Fusion parameters (tuned on validation) | `v2/params/fuse_params_probe_x_mbL5_mbmL5_stage1.json`, `v2/params/fuse_params_final.json` (git) | KB |
+| sha256 of every released file and where it goes | `v2/params/final_weights.sha256` (git) | KB |
+
+In a release asset name `__` stands for `/` under `v2_outputs/` (`ceLr__weights.pt` -> `v2_outputs/ceLr/weights.pt`).
+The embedding files hold the catalog, the 20,000 train queries and the 19,858 test queries.
+
+Start checkpoints (both public, cited in the report): `answerdotai/ModernBERT-large` (masked-language-model
+pre-training only) and `joe32140/ModernBERT-large-msmarco` (ModernBERT-large fine-tuned on MS MARCO; its model card
+names the training set `sentence-transformers/msmarco-co-condenser-margin-mse-sym-mnrl-mean-v1`; no Amazon data).
+The base CE and the GPT-4o mini usage are described in sections 4 and 5. Stages 5-8 use no LLM and no GPT output.
+The code of stage 8 was drafted with ChatGPT as a coding assistant, then ported and validated here.
+
+### F2. Environment
+
+One CUDA GPU with 80 GB (NVIDIA H100) was used for training and for inference; smaller GPUs were not tested
+(`SCORE_BS` sets the batch size of the CE scoring passes). The scripts load the tokenizer and the configuration of
+`answerdotai/ModernBERT-base` and `answerdotai/ModernBERT-large` from the Hugging Face hub, so the machine needs
+internet access (or a filled Hugging Face cache). `pip install -r requirements.txt` (pinned numpy / scipy / scikit-learn, see the determinism note in
+section 3). `v2/pod_setup.sh` documents the setup of the rented machines (RunPod, PyTorch template) that were used.
+
+### F3. Inference with the released weights (no training)
+
+```bash
+git clone https://github.com/KangSungmo/20262R0136DATA30400 && cd 20262R0136DATA30400
+pip install -r requirements.txt
+bash v2/fetch_final.sh                      # about 7.5 GB into v2_outputs/, sha256-checked -> FETCH_FINAL DONE
+cd v2
+W=$PWD/../run NO_PUSH=1 ARM=x_mbL5_mbmL5 ENS="mbL5 mbmL5" BE_TRAIN=none STAGES="be predict seen gate lwl time" \
+  CE_GATE="ceLr:answerdotai/ModernBERT-large" GATE_W=1.0 GATE_TTA=1 \
+  LW_LARGE="lwLn:answerdotai/ModernBERT-large:192:256:ceLr" LW_W="1.0" LW_PERMS=1 TIME_W=0.30 bash pod_test_large.sh
+tail -f ../run/logs/test_large_x_mbL5_mbmL5.log     # last line: TEST_LARGE DONE
+# -> v2_outputs/submission_x_mbL5_mbmL5_gate_ceLrtta_w1.0_lwLn_w1.0_time0.30_matched.csv   (the submitted file)
+```
+
+`W` is a folder for logs, `NO_PUSH=1` turns off the uploads our own runs made to a private work release (no GitHub
+token is needed). About 2 h 40 min on one H100: BM25 9 min (CPU), base CE on 993k pairs 45 min, date step 7 min,
+large CE on 993k pairs 60 min + reverse-order pass on 200k pairs 15 min, listwise on the top-20 22 min, stage 8 1 min.
+The other files written next to it (`..._raw.csv`, the files without `time0.30` / `lwLn`) are the same ranking with
+later stages left out. `SHARD=k/n` and `ROLE=helper` split the two CE passes over several machines (see the header of
+the script); our run used two.
+
+**A new query file** (same format as `test_queries.json`): add `QUERIES_FILE=/abs/path/queries.json ENCODE_QUERIES=1`.
+The two saved BEs then encode the queries of that file (`dense_encode.py`) instead of taking the stored test
+embeddings; every later stage reads the query file. Inverted softmax, the date steps and stage 7 use the whole query
+file as their population, as described in section 2. Check of this path: re-encoding the first 60 test queries with
+the released BE folders gives the stored embeddings up to arithmetic precision (cosine to the stored vector: mean
+0.9999, lowest 0.9994 for `mbL5`; mean 1.0000, lowest 0.9999 for `mbmL5`; float32 on a CPU against bfloat16 on the
+GPU), and a CPU rehearsal of the whole script with small models gives the same submission file with and without
+`ENCODE_QUERIES=1`.
+
+### F4. Training from scratch
+
+Seeds are fixed (42); GPU kernels are not bit-deterministic, so retrained weights differ slightly (section 3).
+All commands run from `v2/`; the 18,000 / 2,000 product-disjoint split is `data304_outputs/split.json`. The `pod_*.sh`
+scripts start themselves in the background and write a log under `$W/logs/` (default `W=/workspace`; the header of each
+script names its log and its last line). `pod_test_large.sh`, `pod_lw_lists.sh`, `pod_lw_large.sh` and `pod_gate.sh` run
+without a GitHub token when `NO_PUSH=1` is set. `pod_be_probe.sh`, `pod_be_e2e.sh` and `pod_ce_new.sh` were written for
+our rented machines: they expect a token (`GH_TOKEN`) and exchange intermediate files through a private work release.
+They are kept as the exact record of how the released weights were trained; the python commands they run
+(`dense_train.py`, `ce_retrain.py`, `cross_rerank.py`, `run_rehearsal.sh`) are in the scripts and in their logs.
+
+| # | What | Command | H100 time |
+|---|---|---|---|
+| A1 | BM25 lists of the train queries (BE hard negatives) | `python bm25_retrieve.py` | CPU 10 min |
+| A2 | Two BEs on all 20,000 train queries (stage `be` of the driver, `BE_TRAIN="mbL5 mbmL5"` instead of `none`): `dense_train.py --mode full --model <start checkpoint> --rr_weight 0.1 --bs 32 --epochs 3 --lr 2e-5 --hard_negs 1 --dlen 512` | `... BE_TRAIN="mbL5 mbmL5" STAGES="be" bash pod_test_large.sh` | 2 x 40 min |
+| A3 | The same two BEs on the 18,000 split-train queries (validation, and candidates for A5) | `ARMS="mbL5 mbmL5" bash pod_be_probe.sh` | 2 x 30 min |
+| A4 | Large CE `ceLr`: 1 epoch on the split-train lists (`train_cross_top50.npz`: the base CE's top-50 per query; 8 wrong candidates from its ranks 1-30 + 4 random), lr 1e-5, 1,024 tokens | `TAG=ceLr BACKBONE=answerdotai/ModernBERT-large EPOCHS=1 LR=1e-5 MICRO=2 ACCUM=2 bash pod_ce_new.sh` | 100 min |
+| A5 | Training lists for the listwise model made by THIS pipeline: BM25 + BE pair top-50 of the 18,000 split-train queries, scored by `ceLr` | `STAGE=score SHARD=0/1 BUILD=1 bash pod_lw_lists.sh`, then (after `LW_LISTS score DONE` in its log) `STAGE=merge SHARDS=1 bash pod_lw_lists.sh` | 65 min |
+| A6 | Large listwise reranker `lwLn`: 1 epoch, initialised from `ceLr`, the 10 best wrong candidates in every list | `STAGE=train TAG=lwLn RLEN=192 CLEN=256 INIT_CE=ceLr BACKBONE=answerdotai/ModernBERT-large EPOCHS=1 EVAL_EVERY=100000 LISTS=lwlists_x_mbL5_mbmL5_ceLr/train_lists.npz NEG_TOP=10 bash pod_lw_large.sh` | 75 min |
+| A7 | Stage 8 has no stored weights: `time_profile.py` fits its ridge model at run time (CPU, 45 s) | | |
+
+The CEs and the listwise model are trained on the 18,000 split-train queries only (also for the test run); only the
+BEs are retrained on all 20,000. The base CE `epoch_02` is not retrainable from this repository alone (section 4a).
+
+### F5. Validation (2,000 validation queries; their products are never seen in training)
+
+```bash
+ARM=x_mbL5_mbmL5 ENS="mbL5 mbmL5" bash pod_be_e2e.sh                         # stages 1-4 on the validation queries
+ARM=x_mbL5_mbmL5 CE="ceLr:answerdotai/ModernBERT-large" TTA=1 GW="1.0" GATE_NAME=tta bash pod_gate.sh   # stage 5
+STAGE=score TAG=lwLn RLEN=192 CLEN=256 INIT_CE=ceLr BACKBONE=answerdotai/ModernBERT-large ARM=x_mbL5_mbmL5 \
+  GATE=ceLrtta_w1.0_m0 bash pod_lw_large.sh                                   # stage 6
+P=../v2_outputs/pred_reh_x_mbL5_mbmL5_cut07
+python time_profile.py --gate $P/gate_ceLrtta_w1.0_m0.npz --lw $P/gate_ceLrtta_w1.0_m0_lwLn.npz --share_target 0.3982 \
+  --val 1 --gold $P/e2e_gold.npz                                               # stages 7-8, prints R@10 before -> after
+```
+
+| System (Recall@10, train-product share of the top-10 held at 0.3982) | validation | Kaggle public |
+|---|---|---|
+| Base pipeline (sections 0-6) + base listwise reranker | 0.7695 | 0.84751 |
+| Stages 1-5 without the reverse-order pass | 0.8160 | 0.87793 |
+| + stage 6 | 0.8240 | 0.88085 |
+| + reverse-order pass in stage 5 | 0.8285 | 0.88216 |
+| + stage 8 = submitted | 0.8335 | 0.88306 |
+
+Validation answers are never train products, while about half of the test answers are; a gain on validation therefore
+shows up smaller on Kaggle, and the share matching of stage 7 cannot be validated with labels (the Kaggle files without
+it scored 0.87662 and 0.87914 against 0.87793 and 0.88085 with it). No setting was chosen on Kaggle scores.
 
 ## 0. What is where
 
