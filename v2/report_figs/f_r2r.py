@@ -1,0 +1,15 @@
+import numpy as np; from style import *
+z=np.load('/home/user/dl/pred_reh_x_mbL5_mbmL5_cut07__r2r_r2rL_self.npz'); k=z['known']
+t=z['self_k'].ravel(); w=z['sub_k'][k].ravel()
+ws=np.sort(w); auc=np.searchsorted(ws,t).mean()/len(ws)
+fig,ax=plt.subplots(figsize=(3.4,2.4))
+bins=np.linspace(-8,10,73)
+ax.hist(w,bins=bins,density=True,color=GRAY,alpha=0.9,label=f'query vs train products in its top-50 ({len(w):,})')
+ax.hist(t,bins=bins,density=True,histtype='stepfilled',color=BLUE,alpha=0.55,label=f'query vs its own other reviews ({len(t):,})')
+ax.hist(t,bins=bins,density=True,histtype='step',color=BLUE,lw=1.2)
+for v,c in [(np.median(w),INK2),(np.median(t),BLUE)]: ax.axvline(v,color=c,lw=0.9,ls=(0,(3,2)))
+ax.set_xlabel('review↔review cross-encoder score (3 reviews vs 2 reviews)'); ax.set_ylabel('density')
+ax.legend(frameon=True,facecolor='white',edgecolor='none',framealpha=1,loc='upper left',fontsize=6.8)
+ax.text(0.98,0.62,f'AUC {auc:.2f}\nmedians {np.median(t):+.1f} vs {np.median(w):+.1f}',transform=ax.transAxes,ha='right',fontsize=7,color=INK)
+ax.set_xlim(-8,10); ax.set_ylim(0,0.29); ax.grid(axis='x',visible=False)
+save(fig,'fig_r2r_score_distribution'); print(auc)
