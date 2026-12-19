@@ -29,6 +29,9 @@ p.add_argument('--max_cells', type=int, default=40, help='most candidates per fo
 p.add_argument('--seed', type=int, default=42, help='order of the training queries and sampling of negatives (use another value '
                'for a continuation run so that it does not repeat the first epoch)')
 p.add_argument('--pool', type=int, default=30, help='training negatives are sampled from the CE top-POOL non-gold candidates')
+p.add_argument('--neg_top', type=int, default=0, help='the NEG_TOP best-scored wrong candidates of the pool are in EVERY training '
+               'list, the other negatives are sampled from the rest of the pool (0 = all negatives sampled uniformly, as before). '
+               'At prediction time the list always holds the hardest wrong candidates; uniform sampling shows only ~6 of the top 10')
 p.add_argument('--rev_len', type=int, default=128, help='token budget of each review')
 p.add_argument('--cand_len', type=int, default=128, help='token budget of each candidate')
 p.add_argument('--epochs', type=float, default=1.0)
@@ -407,7 +410,7 @@ rng = np.random.default_rng(args.seed)
 n_ep = int(math.ceil(args.epochs))
 qorder = np.concatenate([rng.permutation(len(t_q)) for _ in range(n_ep)])[:total * per_step]
 step0 = 0
-LOSS_TAG = f'prior{args.loss_prior_w}_r10{args.loss_r10_w}_{args.loss_r10_tau}'
+LOSS_TAG = f'prior{args.loss_prior_w}_r10{args.loss_r10_w}_{args.loss_r10_tau}' + (f'_negtop{args.neg_top}' if args.neg_top else '')
 last = os.path.join(OUT, 'last.pt')
 if os.path.exists(last):
     ck = torch.load(last, map_location='cpu', weights_only=False)
@@ -422,7 +425,8 @@ say(f'LW train: {total} AdamW steps x {per_step} queries, list sizes {KS} used i
     f'queries per forward {[max(1, min(args.micro, args.max_cells // K)) for K in KS]}, seed {args.seed}, lr {args.lr}/{args.head_lr}, '
     f'review/candidate budget {args.rev_len}/{args.cand_len} tokens, device {dev} | cross-candidate head layers {args.cross_layers} | '
     f'loss: softmax CE' + (f' over listwise + {args.loss_prior_w} * z(CE score)' if args.loss_prior_w else ' over listwise alone') +
-    (f' + {args.loss_r10_w} * R@10 term (tau {args.loss_r10_tau})' if args.loss_r10_w else ''))
+    (f' + {args.loss_r10_w} * R@10 term (tau {args.loss_r10_tau})' if args.loss_r10_w else '') +
+    (f' | the {args.neg_top} best wrong candidates of the pool are in every list' if args.neg_top else ''))
 if step0 > 0 and os.path.exists(TRACK_F):
     TRACK = [e for e in json.load(open(TRACK_F)) if e['step'] <= step0]
 if step0 == 0:
@@ -441,7 +445,8 @@ for step in range(step0, total):
         r_ = np.random.default_rng(100003 * step + a // chunk + 7919 * (args.seed - 42))
         batch, tgt, pri = [], [], []
         for i in rows:
-            negs = r_.choice(neg_pool[i][:pool_for(K)], K - 1, replace=False)
+            pool_i = neg_pool[i][:pool_for(K)]; nt = min(args.neg_top, K - 1)
+            negs = np.concatenate([pool_i[:nt], r_.choice(pool_i[nt:], K - 1 - nt, replace=False)]) if nt else r_.choice(pool_i, K - 1, replace=False)
             cands = np.concatenate([[t_gold[i]], negs]); perm = r_.permutation(K)
             batch.append((t_q[i], cands[perm])); tgt.append(int(np.where(perm == 0)[0][0]))
             if args.loss_prior_w:

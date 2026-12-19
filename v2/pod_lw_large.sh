@@ -7,6 +7,8 @@
 #   STAGE=score ARM=mbL bash pod_lw_large.sh         scores the top-20 AFTER the large-CE gate of the arm's val ranking
 #                                                    (pred_reh_<ARM>_cut07/gate_<GATE>.npz), then gate + w * z20(listwise)
 #   TAG=lwL  INIT_CE=ceL  BACKBONE=joe32140/ModernBERT-large-msmarco  RLEN=128  CLEN=128  LR=1e-5  MICRO=2  ACCUM=2
+#   LISTS=lwlists_<arm>_<ce>/train_lists.npz   training lists made by the new pipeline (pod_lw_lists.sh) instead of the old ones
+#   NEG_TOP=10                                 the 10 best wrong candidates are in every training list (default 0: uniform sampling)
 # log /workspace/logs/lw_large_<TAG>_<STAGE>.log ; last line "LW_LARGE <STAGE> DONE". Val only.
 set -uo pipefail
 export PYTHONUNBUFFERED=1
@@ -18,7 +20,7 @@ LOG=$W/logs/lw_large_${TAG}_$STAGE.log
 [ -n "${GH_TOKEN:-}" ] || export GH_TOKEN=$(cat $W/.gh_token 2>/dev/null || true)
 if [ -z "${POD_INNER:-}" ]; then
   [ -n "${GH_TOKEN:-}" ] || [ "${NO_PUSH:-0}" = 1 ] || { echo "GH_TOKEN is not set"; exit 1; }
-  export STAGE TAG INIT_CE BACKBONE RLEN CLEN LR MICRO ACCUM EPOCHS ARM=${ARM:-} GATE=${GATE:-}
+  export STAGE TAG INIT_CE BACKBONE RLEN CLEN LR MICRO ACCUM EPOCHS ARM=${ARM:-} GATE=${GATE:-} LISTS=${LISTS:-} NEG_TOP=${NEG_TOP:-0}
   [ -f $LOG ] && mv $LOG $LOG.$(date +%m%d_%H%M%S)
   POD_INNER=1 setsid nohup bash "$0" > $LOG 2>&1 < /dev/null &
   sleep 1; echo "started (pid $!), log: $LOG     (done = LW_LARGE $STAGE DONE)"
@@ -36,6 +38,12 @@ done
 [ -f $O/$INIT_CE/weights.pt ] || python pod_io.py pull $INIT_CE/weights.pt || fail "weights of the CE $INIT_CE"
 ARCH="--backbone $BACKBONE --init $O/$INIT_CE/weights.pt --rev_len $RLEN --cand_len $CLEN --k 20 --cross_layers 2"
 TRAIN="$ARCH --lr $LR --head_lr 1e-4 --micro $MICRO --accum $ACCUM --eval_k 20 --eval_perms 1 --eval_bs ${EVAL_BS:-4}"
+if [ -n "${LISTS:-}" ]; then
+  [ -f $O/$LISTS ] || python pod_io.py pull $LISTS || fail "training lists $LISTS"
+  TRAIN="$TRAIN --train_lists $O/$LISTS"
+fi
+[ "${NEG_TOP:-0}" = 0 ] || TRAIN="$TRAIN --neg_top $NEG_TOP"
+echo "training lists: ${LISTS:-train_cross_top50.npz (old pipeline)} | fixed top negatives: ${NEG_TOP:-0}"
 case $STAGE in
   probe)
     python listwise_rerank.py --tag ${TAG}_probe --limit ${LIMIT:-64} --epochs 1 --eval_every 100000 --save_every 100000 $TRAIN 2>&1 \
