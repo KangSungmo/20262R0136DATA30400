@@ -1,0 +1,13 @@
+{
+ "w": [
+  0.2,
+  0.8
+ ],
+ "a": 0.8,
+ "t": 0.7,
+ "names": [
+  "bm25",
+  "dense_probe_x_mbL5_mbmL5.npz"
+ ],
+ "val_recall10": 0.744
+}

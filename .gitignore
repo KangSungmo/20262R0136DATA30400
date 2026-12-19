@@ -1,0 +1,4 @@
+v2_outputs/
+__pycache__/
+*.pyc
+v2/predict_cands.sh

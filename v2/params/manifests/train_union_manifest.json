@@ -1,0 +1,21 @@
+{
+ "args": {
+  "dense": "../v2_outputs/dense_val.npz",
+  "out": "../v2_outputs/union_train.npz",
+  "bm25_k": 200,
+  "dense_k": 200,
+  "w_bm25": 0.2,
+  "a": 0.8,
+  "t": 0.7,
+  "limit": 0
+ },
+ "seed": 42,
+ "python": "3.10.20",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.10.0+cu128",
+ "transformers": "5.20.2",
+ "numpy": "2.2.6",
+ "bm25s": "0.3.17",
+ "n": 18000,
+ "width": 400
+}

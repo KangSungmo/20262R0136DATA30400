@@ -1,0 +1,79 @@
+{
+ "args": {
+  "val": "/home/ec2-user/SageMaker/20262R0136DATA30400/v2_outputs/val_ltr_feats.npz",
+  "test": "/home/ec2-user/SageMaker/20262R0136DATA30400/v2_outputs/test_ltr_feats.npz",
+  "gate": "/home/ec2-user/SageMaker/20262R0136DATA30400/v2_outputs/moe_gate.npz",
+  "item_cat": "/home/ec2-user/SageMaker/20262R0136DATA30400/v2_outputs/item_cat.npz",
+  "tag": "ltr"
+ },
+ "seed": 42,
+ "python": "3.10.20",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.10.0+cu128",
+ "transformers": "5.20.2",
+ "numpy": "2.2.6",
+ "bm25s": "0.3.17",
+ "results": {
+  "lambdarank": {
+   "r10": 0.716,
+   "rounds": [
+    1,
+    1,
+    18,
+    117,
+    1
+   ]
+  },
+  "lambdarank_cat": {
+   "r10": 0.7245,
+   "rounds": [
+    1,
+    4,
+    22,
+    61,
+    192
+   ]
+  },
+  "xendcg_cat": {
+   "r10": 0.7245,
+   "rounds": [
+    47,
+    39,
+    20,
+    5,
+    8
+   ]
+  },
+  "lambdarank_raw3": {
+   "r10": 0.711,
+   "rounds": [
+    269,
+    85,
+    92,
+    109,
+    46
+   ]
+  },
+  "lambdarank_raw9": {
+   "r10": 0.7235,
+   "rounds": [
+    191,
+    31,
+    73,
+    141,
+    4
+   ]
+  },
+  "lambdarank_raw_cat": {
+   "r10": 0.726,
+   "rounds": [
+    227,
+    111,
+    9,
+    151,
+    1
+   ]
+  }
+ },
+ "best": "lambdarank_raw_cat"
+}

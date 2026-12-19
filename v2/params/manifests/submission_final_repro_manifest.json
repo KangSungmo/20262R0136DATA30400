@@ -1,0 +1,54 @@
+{
+ "args": {
+  "mode": "test",
+  "dense": [
+   "../v2_outputs/dense_full.npz"
+  ],
+  "bm25_k": 200,
+  "dense_k": 200,
+  "params": "../v2_outputs/fuse_params_final.json",
+  "out": "../v2_outputs/submission_final_repro.csv",
+  "save_cands": 0,
+  "pseudo_out": "",
+  "exclude_train": 0,
+  "known": 0,
+  "w_rev": 0.5,
+  "w_rev_dense": 0.0,
+  "w_time": 0.3,
+  "w_near": 0.3,
+  "cross": [
+   "../v2_outputs/test_cross.npz"
+  ],
+  "attn": [],
+  "cands_tag": "",
+  "save_union": "../v2_outputs/union_test_final.npz",
+  "funnel": 1,
+  "cv": 0,
+  "assign_diag": 0,
+  "hits_out": "",
+  "bn_dump": "",
+  "bn_k": 100,
+  "bn_fixed": ""
+ },
+ "seed": 42,
+ "python": "3.10.22",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.12.1+cu130",
+ "numpy": "1.26.4",
+ "bm25s": "0.3.17",
+ "params": {
+  "w": [
+   0.1,
+   0.6000000000000001,
+   0.3
+  ],
+  "a": 0.6,
+  "t": 0.7,
+  "names": [
+   "bm25",
+   "dense_val.npz",
+   "cross"
+  ],
+  "val_recall10": 0.731
+ }
+}

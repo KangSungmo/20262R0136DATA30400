@@ -1,0 +1,23 @@
+{
+ "args": {
+  "union": "/home/ec2-user/SageMaker/20262R0136DATA30400/v2_outputs/union_train.npz",
+  "k": 50,
+  "min_group": 1000,
+  "skip_cands": 0
+ },
+ "seed": 42,
+ "python": "3.10.20",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.10.0+cu128",
+ "transformers": "5.20.2",
+ "numpy": "2.2.6",
+ "bm25s": "0.3.17",
+ "groups": [
+  "Kitchen & Dining",
+  "Home D\u00e9cor Products",
+  "Furniture",
+  "Bath",
+  "else"
+ ],
+ "val_acc": 0.9425
+}

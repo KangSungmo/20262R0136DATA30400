@@ -1,0 +1,21 @@
+{
+ "args": {
+  "union": "../v2_outputs/union_test_final.npz",
+  "mode": "test",
+  "topk": 50,
+  "lam": 0.7,
+  "known": 1,
+  "out": "../v2_outputs/submission_final_era_known.csv",
+  "era_out": "/home/ec2-user/SageMaker/20262R0136DATA30400/v2_outputs/era_pred"
+ },
+ "seed": 42,
+ "python": "3.10.22",
+ "platform": "Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.34",
+ "torch": "2.12.1+cu130",
+ "numpy": "1.26.4",
+ "bm25s": "0.3.17",
+ "b_pred": 1.6626566482522451,
+ "b_known": 0.8252105989583229,
+ "b_rand": 3.383488556633676,
+ "era_r2": 0.5142703906097343
+}
