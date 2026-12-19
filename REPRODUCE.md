@@ -1,8 +1,11 @@
 # Reproducing the submission
 
 Task: for each query (5 reviews of one product) rank the 50,000 catalog products; metric Recall@10.
-All code is in `v2/`. The notebooks in the repository root are the earlier ColBERT experiments; one of them
-trained the base cross-encoder checkpoint the final system still uses (section 4).
+All code is in `v2/`. The repository is laid out by the three experiment phases of the report (Table 1):
+`phase1_baselines/`, `phase2_finetuned_rerank/`, `phase3_scaleup_seen/`. Each phase folder has a README that names the
+rows of Table 1, the scripts of `v2/` and the commands of that phase. The notebooks in `phase2_finetuned_rerank/` are the
+earlier ColBERT experiments; four of them (`base_ce_notebooks/`) trained the base cross-encoder checkpoint the final
+system still uses (section 4).
 
 **The submitted system is described in section F (Kaggle public 0.90341).** Sections 0-6 describe the base
 pipeline (BM25 + base bi-encoder + base cross-encoder, Kaggle public 0.84751). Its code (`predict.sh`, `fuse.py`,
@@ -197,10 +200,6 @@ Stage 10 moves only products with train reviews as well (validation 0.8335 -> 0.
 * On the test queries the two stages together put a product from outside the top-10 into the top-10 of 68.8% of the
   queries; the first place changes in 10.0%; the train-product share of the top-10 stays 0.3935.
 
-`r2r_ce.py`, `r2r_apply.py` and `pod_r2r.sh` (a cross-encoder that reads the query reviews and a train product's
-reviews together, for the same re-ordering step; `R2R=...` in the driver) are an experiment of the last day and are not
-part of the submitted system.
-
 ## 0. What is where
 
 | Item | Where | Size |
@@ -299,7 +298,8 @@ of the same query); 3 epochs, batch 32, lr 3e-5, warmup 6%, temperature 0.05, qu
 
 ## 4. The cross-encoder (CE)
 
-**4a. Original CE (`epoch_02`)** was trained by `DATA304_ModernBERT_Cross_Training_PairLoss.ipynb`
+**4a. Original CE (`epoch_02`)** was trained by `DATA304_ModernBERT_Cross_Training_PairLoss.ipynb` (the notebooks of
+this section are in `phase2_finetuned_rerank/base_ce_notebooks/`)
 (ModernBERT-base, 3 epochs on the 18k split-train queries, lr 2e-5, seed 42, 4 queries per AdamW step,
 max length 1024, gold + 4 hard + 2 random + 1 sibling-category + 1 same-category negatives; loss = listwise
 ranking CE + 0.1 class-balanced pair BCE + 0.1 aspect loss on the GPT-4o mini aspect labels; epoch 2 selected
@@ -329,10 +329,11 @@ TAG=ce_r2 CE_ARGS="--neg_cap 2 --aspect_w 0" bash run_ce_retrain.sh   # ~4 h, wr
 
 ## 5. GPT-4o mini usage (course rule: prompts, outputs and call count)
 
-* One use only: product aspect extraction from **catalog metadata** (title, store, features, description;
+* One use in the pipeline: product aspect extraction from **catalog metadata** (title, store, features, description;
   truncated to 200/100/700/900 characters). No review text is ever sent.
 * Model `gpt-4o-mini`, temperature 0, JSON output, at most 64 products per request.
-* System prompt: `SYSTEM_PROMPT` in `DATA304_ColBERT_MultiAspect.ipynb` (aspect extraction cell).
+* System prompt: `SYSTEM_PROMPT` in `phase2_finetuned_rerank/base_ce_notebooks/DATA304_ColBERT_MultiAspect.ipynb`
+  (aspect extraction cell).
 * Logs (gzipped): `data304_outputs/llm/llm_attempts.jsonl.gz` (one line per API call, written before the call),
   `llm_inputs.jsonl.gz` (request messages), `llm_outputs.jsonl.gz` (raw responses + token usage); result:
   `data304_outputs/metadata_aspects.json`.
@@ -340,6 +341,10 @@ TAG=ce_r2 CE_ARGS="--neg_cap 2 --aspect_w 0" bash run_ce_retrain.sh   # ~4 h, wr
   12,397,984 prompt + 4,501,432 completion tokens.
 * `python v2/llm_audit.py` recomputes these numbers and checks that no request contains review text
   (only catalog fields; 3,000 random review snippets searched in all requests: 0 found).
+* Not part of any pipeline stage: two pilots asked GPT-4o mini for extra product text from catalog metadata
+  (`v2/gpt_pilot.py`, 10 calls; `v2/gpt_memo.py`, 74 calls; no review text; the prompts are in the two scripts). Both
+  were measured on validation and dropped, and no output of them is used. With these 84 exploratory calls the project
+  made 869 calls.
 
 ## 6. Validation numbers to expect
 
