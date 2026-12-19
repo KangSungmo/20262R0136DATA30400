@@ -13,7 +13,7 @@ The release is created as a DRAFT on the first push. Never publish it: it holds 
 Env: OUT_DIR (default <repo>/v2_outputs), POD_IO_TAG (default pod-io; TAG=v1.0|work-backup|pod-io also works), REPO (default KangSungmo/20262R0136DATA30400).
 Last line: POD_IO PUSH OK / POD_IO PULL OK (anything else = failed, nothing half-written is left under its final name).
 """
-import hashlib, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import hashlib, http.client, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.abspath(os.environ.get('OUT_DIR', os.path.join(ROOT, 'v2_outputs')))
@@ -87,7 +87,7 @@ def gh(method, url, body=None, headers=None, data=None, ok=(200, 201, 204)):
                 if method == 'GET' and e.code in (429, 500, 502, 503, 504) and attempt < 5:
                     say(f'  {method} -> HTTP {e.code}, retry {attempt + 1}/5'); time.sleep(5 * (attempt + 1)); continue
                 raise
-            except (urllib.error.URLError, OSError) as e:      # connection refused / reset / timeout: a GET is safe to repeat
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:   # connection refused / reset / timeout / a body cut short (IncompleteRead): a GET is safe to repeat
                 if method == 'GET' and attempt < 5:
                     say(f'  {method} failed ({type(e).__name__}: {str(e)[:80]}), retry {attempt + 1}/5'); time.sleep(5 * (attempt + 1)); continue
                 raise
