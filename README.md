@@ -4,7 +4,7 @@ Given five reviews of an unknown product, rank the 50,000 catalog products (Reca
 
 ## 🪂🚀 How to reproduce
 
-Pick the row that fits. Each one is **one script**, run from the repository root after `git clone`. ✅ and 🏋️ install the
+Pick the row that fits. Each one is **one script**, run from the repository root after `git clone`. 🏎️ and 🏋️ install the
 requirements and download what they need by themselves.
 
 | | You want | Run this | Needs | Time |
