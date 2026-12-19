@@ -53,6 +53,12 @@
 #            review-time profile step (time_profile.py): products without a train review inside the final top-20 are
 #            re-sorted with  + TIME_W (0.30) * (time-profile score - date term); train products keep their slots.
 #            -> submission_<ARM>_<gate name>_<tag>_w<W>_time<TIME_W>_matched.csv / _raw.csv
+#   stage seenrank (after time, STAGES="time seenrank" or at the end of a full run): products WITH train reviews are
+#            re-ordered inside the positions they hold; products without train reviews do not move.
+#            META_LAM=1.0  review-metadata match (meta_match.py, CPU, weights params/meta_match_w.json): THE SUBMITTED FILE
+#                          -> submission_<ARM>_<gate name>_<tag>_w<W>_time<TIME_W>_meta<META_LAM>_matched.csv
+#            R2R="tag:backbone:rev_len" [R2R_W 1.0, R2R_DEPTH 20]  review<->review cross-encoder (r2r_ce.py score on the
+#                          GPU, r2r_apply.py): experiment, not part of the submitted file; can be combined with META_LAM
 # log /workspace/logs/test_large_<ARM>.log ; result lines TEST_LARGE_RESULT ... ; last line "TEST_LARGE DONE".
 set -uo pipefail
 export PYTHONUNBUFFERED=1
@@ -402,11 +408,52 @@ if has time && [ -n "${LW_LARGE:-}" ] && [ "$ROLE" = main ]; then
   for WL in ${LW_W:-0.1 0.25}; do
     for MS in 1 0; do
       NM=$O/submission_${ARM}_${GN}_${LT}_w${WL}_time${TW}_$([ $MS = 1 ] && echo matched || echo raw).csv
-      QUERIES=$Q python time_profile.py --gate $P/$GN.npz --lw $LF --w_lw $WL $([ $MS = 1 ] && echo "--ref_dump $P/era_dump.npz" || echo "--const 0") \
+      QUERIES=$Q python time_profile.py --gate $P/$GN.npz --lw $LF --w_lw $WL $([ $MS = 1 ] && echo "--ref_dump $P/era_dump.npz --out_dump $P/${GN}_${LT}_w${WL}_time${TW}.npz" || echo "--const 0") \
         --weight $TW --out $NM | grep -E "^TIME_PROFILE" || fail "time-profile step ($NM)"
       echo "TEST_LARGE_RESULT ... + large listwise $LT (w $WL) + time profile ($TW), $([ $MS = 1 ] && echo 'train-product share held' || echo 'raw'): $NM ($(wc -l < $NM) lines)"
       push $NM
     done
+  done
+fi
+
+# ---- seenrank: products WITH train reviews are re-ordered inside the positions they hold (after the time step) ----
+# R2R="tag:backbone:rev_len" (review<->review cross-encoder r2r_ce.py, weight R2R_W, first R2R_DEPTH positions) and / or
+# META_LAM=<lam> (review-metadata match meta_match.py: dates of all review pairs, helpful votes, rating, verified flag).
+# Products without train reviews do not move, so the train-product share of the top-10 stays as it is.
+if has seenrank && [ -n "${LW_LARGE:-}" ] && [ "$ROLE" = main ]; then
+  IFS=: read LT LB LRV LCD LIN <<< "$LW_LARGE"
+  GNAME=""; for SPECC in ${CE_GATE:-}; do TG=${SPECC%%:*}; [ "${GATE_TTA:-0}" = 1 ] && TG=${TG}tta; GNAME=${GNAME:+${GNAME}_and_}$TG; done
+  GN=gate_${GNAME}_w${GATE_W:-0.75}; TW=${TIME_W:-0.30}; RW=${R2R_W:-1.0}; RD=${R2R_DEPTH:-20}; ML=${META_LAM:-}
+  [ -n "${R2R:-}" ] || [ -n "$ML" ] || fail "stage seenrank needs R2R=tag:backbone:rev_len and / or META_LAM=<lam>"
+  echo "== seenrank: train products re-ordered inside their positions (review<->review CE: ${R2R:-none}${R2R:+, w $RW, depth $RD}; metadata match lam: ${ML:-none}) $(date)"
+  [ -f $P/$GN.npz ] || python pod_io.py pull pred_test_$ARM/$GN.npz || fail "no $P/$GN.npz: run the stage gate first"
+  RF=""
+  if [ -n "${R2R:-}" ]; then
+    IFS=: read RT RB RRV <<< "$R2R"; RRV=${RRV:-192}; RF=$P/r2r_${RT}_full.npz
+    [ -f $O/r2r_$RT/weights.pt ] || python pod_io.py pull r2r_$RT/weights.pt || fail "weights of the review<->review CE $RT"
+    [ -f $RF ] || QUERIES=$Q python r2r_ce.py score --tag $RT --backbone $RB --rev_len $RRV --dump $P/$GN.npz --out $RF --modes full 2>&1 \
+      | grep --line-buffered -E "^R2R|Error|Traceback|out of memory|assert" | cut -c1-400
+    [ -f $RF ] || fail "review<->review scores ($RF)"
+    push $RF
+  fi
+  for WL in ${LW_W:-0.1 0.25}; do
+    TD=$P/${GN}_${LT}_w${WL}_time${TW}.npz; [ -f $TD ] || fail "no $TD: run the stage time first"
+    BASE=$O/submission_${ARM}_${GN}_${LT}_w${WL}_time${TW}; MD=""
+    if [ -n "$ML" ]; then
+      MD=$P/${GN}_${LT}_w${WL}_time${TW}_meta$ML.npz
+      QUERIES=$Q python meta_match.py apply --gate $P/$GN.npz --dump $TD --w params/meta_match_w.json --lam $ML --out_dump $MD \
+        $([ -z "$RF" ] && echo "--out ${BASE}_meta${ML}_matched.csv") | grep -E "^META_MATCH" || fail "metadata-match step"
+      [ -f $MD ] || fail "metadata-match step (no $MD)"
+      NM=${BASE}_meta${ML}_matched.csv
+    fi
+    if [ -n "$RF" ]; then
+      NM=${BASE}_r2r${RW}d${RD}${ML:+_meta$ML}_matched.csv
+      QUERIES=$Q python r2r_apply.py apply --gate $P/$GN.npz --dump $TD --r2r $RF --field full --w $RW --depth $RD ${MD:+--meta $MD --lam $ML} --out $NM \
+        | grep -E "^R2R_APPLY" || fail "review<->review step ($NM)"
+    fi
+    [ -f $NM ] || fail "no $NM"
+    echo "TEST_LARGE_RESULT ... + time profile ($TW) + train products re-ordered (review<->review CE ${R2R:-none}${R2R:+, w $RW, depth $RD}; metadata match lam ${ML:-none}): $NM ($(wc -l < $NM) lines)"
+    push $NM
   done
 fi
 

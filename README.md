@@ -2,7 +2,7 @@
 
 Given five reviews of an unknown product, rank the 50,000 catalog products (Recall@10).
 
-Submitted system (`v2/`, Kaggle public 0.88306):
+Submitted system (`v2/`, Kaggle public 0.89596):
 
 ```
 5 reviews ─┬─ BM25 ─────────────────────────────────┐
@@ -14,7 +14,9 @@ Submitted system (`v2/`, Kaggle public 0.88306):
                                                                ▼
    large ModernBERT listwise reranker on the top-20
                                                                ▼
-   label-free share matching for products with train reviews + review-time profile step -> top-10
+   label-free share matching for products with train reviews + review-time profile step
+                                                               ▼
+   review-metadata match for products with train reviews (dates, helpful votes, rating, verified flag) -> top-10
 ```
 
 * How to reproduce the submitted file, run on a new query file, or retrain: [REPRODUCE.md](REPRODUCE.md) (section F)

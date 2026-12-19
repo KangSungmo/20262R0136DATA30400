@@ -4,12 +4,12 @@ Task: for each query (5 reviews of one product) rank the 50,000 catalog products
 All code is in `v2/`. The notebooks in the repository root are the earlier ColBERT experiments; one of them
 trained the base cross-encoder checkpoint the final system still uses (section 4).
 
-**The submitted system is described in section F (Kaggle public 0.88306).** Sections 0-6 describe the base
+**The submitted system is described in section F (Kaggle public 0.89596).** Sections 0-6 describe the base
 pipeline (BM25 + base bi-encoder + base cross-encoder, Kaggle public 0.84751). Its code (`predict.sh`, `fuse.py`,
 `era_rerank.py`), its base cross-encoder and its GPT-4o mini usage are still part of the final system; items marked
 **[PENDING]** in sections 0-6 concern only that earlier base system.
 
-## F. Final system (submitted file, Kaggle public 0.88306)
+## F. Final system (submitted file, Kaggle public 0.89596)
 
 ### F0. Stages
 
@@ -24,7 +24,9 @@ pipeline (BM25 + base bi-encoder + base cross-encoder, Kaggle public 0.84751). I
 | 7 | Share matching ("matched") | one constant is added to the products that have train reviews, inside the top-20, so that their share of the top-10 equals their share in the stage-4 ranking. Label-free. Reason: the validation answers are never train products, so validation cannot see that a text-only CE pushes train products down | `ce_gate.py final`, `time_profile.py` |
 | 8 | Review-time profile step | a ridge model predicts, from catalog text, when a product is reviewed; products WITHOUT train reviews inside the top-20 get + 0.30 * (time score - date term) and are re-sorted among themselves; products with train reviews keep product and slot | `time_profile.py` |
 
-One driver runs all of it: `v2/pod_test_large.sh` (stages `be predict seen gate lwl time`; a finished stage is skipped,
+| 9 | Review-metadata match | products WITH train reviews only. Every query review is compared with the candidate's five train reviews on the numbers attached to a review: dates (all 25 review pairs, Laplace kernels of 0.25 / 1 / 3 years), helpful votes, star rating, verified-purchase flag. M = weighted sum of the six features; the weights are fitted on train data only (3 + 2 splits of the train products' own reviews, 15 wrong products of the same leaf category, conditional logit). Over all 50 candidates (the 20 final positions, then the other 30 by stage-5 score) the train products are re-ordered among the positions that train products hold, by score + 1.0 * (M - date term of stage 4). Products without train reviews do not move, so the train-product share of the top-10 is unchanged. No review text, no LLM | `meta_match.py` |
+
+One driver runs all of it: `v2/pod_test_large.sh` (stages `be predict seen gate lwl time seenrank`; a finished stage is skipped,
 so a stopped run continues where it was).
 
 ### F1. Files
@@ -38,6 +40,7 @@ so a stopped run continues where it was).
 | Large listwise reranker `lwLn` (initialised from `ceLr`) | release `v1.0`: `lw_lwLn__weights.pt` | 1.6 GB |
 | Base-CE scores of the train candidates (read by `listwise_rerank.py`), BM25 lists of the train queries | release `v1.0`: `train_cross_top50.npz`, `bm25_topk.npz` | 0.1 GB |
 | Fusion parameters (tuned on validation) | `v2/params/fuse_params_probe_x_mbL5_mbmL5_stage1.json`, `v2/params/fuse_params_final.json` (git) | KB |
+| Weights of stage 9 (six numbers, fitted on the 20,000 train products) | `v2/params/meta_match_w.json` (git) | KB |
 | sha256 of every released file and where it goes | `v2/params/final_weights.sha256` (git) | KB |
 
 In a release asset name `__` stands for `/` under `v2_outputs/` (`ceLr__weights.pt` -> `v2_outputs/ceLr/weights.pt`).
@@ -46,7 +49,7 @@ The embedding files hold the catalog, the 20,000 train queries and the 19,858 te
 Start checkpoints (both public, cited in the report): `answerdotai/ModernBERT-large` (masked-language-model
 pre-training only) and `joe32140/ModernBERT-large-msmarco` (ModernBERT-large fine-tuned on MS MARCO; its model card
 names the training set `sentence-transformers/msmarco-co-condenser-margin-mse-sym-mnrl-mean-v1`; no Amazon data).
-The base CE and the GPT-4o mini usage are described in sections 4 and 5. Stages 5-8 use no LLM and no GPT output.
+The base CE and the GPT-4o mini usage are described in sections 4 and 5. Stages 5-9 use no LLM and no GPT output.
 The code of stage 8 was drafted with ChatGPT as a coding assistant, then ported and validated here.
 
 ### F2. Environment
@@ -64,18 +67,20 @@ git clone https://github.com/KangSungmo/20262R0136DATA30400 && cd 20262R0136DATA
 pip install -r requirements.txt
 bash v2/fetch_final.sh                      # about 7.5 GB into v2_outputs/, sha256-checked -> FETCH_FINAL DONE
 cd v2
-W=$PWD/../run NO_PUSH=1 ARM=x_mbL5_mbmL5 ENS="mbL5 mbmL5" BE_TRAIN=none STAGES="be predict seen gate lwl time" \
+W=$PWD/../run NO_PUSH=1 ARM=x_mbL5_mbmL5 ENS="mbL5 mbmL5" BE_TRAIN=none STAGES="be predict seen gate lwl time seenrank" \
   CE_GATE="ceLr:answerdotai/ModernBERT-large" GATE_W=1.0 GATE_TTA=1 \
-  LW_LARGE="lwLn:answerdotai/ModernBERT-large:192:256:ceLr" LW_W="1.0" LW_PERMS=1 TIME_W=0.30 bash pod_test_large.sh
+  LW_LARGE="lwLn:answerdotai/ModernBERT-large:192:256:ceLr" LW_W="1.0" LW_PERMS=1 TIME_W=0.30 META_LAM=1.0 bash pod_test_large.sh
 tail -f ../run/logs/test_large_x_mbL5_mbmL5.log     # last line: TEST_LARGE DONE
-# -> v2_outputs/submission_x_mbL5_mbmL5_gate_ceLrtta_w1.0_lwLn_w1.0_time0.30_matched.csv   (the submitted file)
+# -> v2_outputs/submission_x_mbL5_mbmL5_gate_ceLrtta_w1.0_lwLn_w1.0_time0.30_meta1.0_matched.csv   (the submitted file)
 ```
 
 `W` is a folder for logs, `NO_PUSH=1` turns off the uploads our own runs made to a private work release (no GitHub
 token is needed). About 2 h 40 min on one H100: BM25 9 min (CPU), base CE on 993k pairs 45 min, date step 7 min,
-large CE on 993k pairs 60 min + reverse-order pass on 200k pairs 15 min, listwise on the top-20 22 min, stage 8 1 min.
-The other files written next to it (`..._raw.csv`, the files without `time0.30` / `lwLn`) are the same ranking with
-later stages left out. `SHARD=k/n` and `ROLE=helper` split the two CE passes over several machines (see the header of
+large CE on 993k pairs 60 min + reverse-order pass on 200k pairs 15 min, listwise on the top-20 22 min, stages 8 and 9 about 1 min each (CPU).
+The other files written next to it (`..._raw.csv`, the files without `meta1.0` / `time0.30` / `lwLn`) are the same ranking with
+later stages left out. Check: run on the stored stage-6 score files of the test run, the commands of stages 7-9 give the
+submitted file byte for byte (sha256 `a23f34dc7308e147efdf10c80eee9ba582ed6400e25a211fdc5070b886e1228b`) and, without
+stage 9, the earlier 0.88306 file. `SHARD=k/n` and `ROLE=helper` split the two CE passes over several machines (see the header of
 the script); our run used two.
 
 **A new query file** (same format as `test_queries.json`): add `QUERIES_FILE=/abs/path/queries.json ENCODE_QUERIES=1`.
@@ -107,6 +112,7 @@ They are kept as the exact record of how the released weights were trained; the 
 | A5 | Training lists for the listwise model made by THIS pipeline: BM25 + BE pair top-50 of the 18,000 split-train queries, scored by `ceLr` | `STAGE=score SHARD=0/1 BUILD=1 bash pod_lw_lists.sh`, then (after `LW_LISTS score DONE` in its log) `STAGE=merge SHARDS=1 bash pod_lw_lists.sh` | 65 min |
 | A6 | Large listwise reranker `lwLn`: 1 epoch, initialised from `ceLr`, the 10 best wrong candidates in every list | `STAGE=train TAG=lwLn RLEN=192 CLEN=256 INIT_CE=ceLr BACKBONE=answerdotai/ModernBERT-large EPOCHS=1 EVAL_EVERY=100000 LISTS=lwlists_x_mbL5_mbmL5_ceLr/train_lists.npz NEG_TOP=10 bash pod_lw_large.sh` | 75 min |
 | A7 | Stage 8 has no stored weights: `time_profile.py` fits its ridge model at run time (CPU, 45 s) | | |
+| A8 | Stage 9: six weights in `v2/params/meta_match_w.json`, refitted on the train products by | `python meta_match.py fit --out_w params/meta_match_w.json` | CPU 1 min |
 
 The CEs and the listwise model are trained on the 18,000 split-train queries only (also for the test run); only the
 BEs are retrained on all 20,000. The base CE `epoch_02` is not retrainable from this repository alone (section 4a).
@@ -120,7 +126,9 @@ STAGE=score TAG=lwLn RLEN=192 CLEN=256 INIT_CE=ceLr BACKBONE=answerdotai/ModernB
   GATE=ceLrtta_w1.0_m0 bash pod_lw_large.sh                                   # stage 6
 P=../v2_outputs/pred_reh_x_mbL5_mbmL5_cut07
 python time_profile.py --gate $P/gate_ceLrtta_w1.0_m0.npz --lw $P/gate_ceLrtta_w1.0_m0_lwLn.npz --share_target 0.3982 \
-  --val 1 --gold $P/e2e_gold.npz                                               # stages 7-8, prints R@10 before -> after
+  --val 1 --gold $P/e2e_gold.npz --out_dump $P/final_dump_val.npz              # stages 7-8, prints R@10 before -> after
+python meta_match.py apply --val 1 --gate $P/gate_ceLrtta_w1.0_m0.npz --dump $P/final_dump_val.npz --sim 6 --controls 1
+                                                                               # stage 9 (weights fitted on the 18,000 only)
 ```
 
 | System (Recall@10, train-product share of the top-10 held at 0.3982) | validation | Kaggle public |
@@ -129,11 +137,28 @@ python time_profile.py --gate $P/gate_ceLrtta_w1.0_m0.npz --lw $P/gate_ceLrtta_w
 | Stages 1-5 without the reverse-order pass | 0.8160 | 0.87793 |
 | + stage 6 | 0.8240 | 0.88085 |
 | + reverse-order pass in stage 5 | 0.8285 | 0.88216 |
-| + stage 8 = submitted | 0.8335 | 0.88306 |
+| + stage 8 | 0.8335 | 0.88306 |
+| + stage 9 = submitted | 0.8335 (cannot change, see below) | 0.89596 |
 
 Validation answers are never train products, while about half of the test answers are; a gain on validation therefore
 shows up smaller on Kaggle, and the share matching of stage 7 cannot be validated with labels (the Kaggle files without
 it scored 0.87662 and 0.87914 against 0.87793 and 0.88085 with it). No setting was chosen on Kaggle scores.
+
+Stage 9 moves only products with train reviews, so validation Recall@10 cannot change (0.8335 -> 0.8335, identical
+per query). Its evidence, all printed by the commands above and by `python meta_match.py proxy --gate <test gate npz>`:
+* Simulation on validation ("seen world"): the answer is treated as a train product that is known through 2 of its own
+  5 reviews, the query keeps the other 3, every train candidate is known through 2 reviews: Recall@10 0.8513 -> 0.8887
+  (per 2,000 queries 83 won, 8 lost; 6 random splits). Dates alone: +1.30pt. Controls: metadata scores shuffled among
+  the train candidates -11.4pt; answer known through another product's reviews -10.7pt.
+* Label-free check on the test queries: for the 1,683 queries where the large CE is very sure and picks a train
+  product, M alone ranks that product first among the (on average 16.7) train candidates in 0.599 of the queries; the
+  date term of stage 4 does so in 0.318 (pairwise order right 0.920 against 0.785).
+* The six weights come from train data only (`fit`: right product first of 16 in 0.52); kernel widths and the weight
+  1.0 of the step were set once, not searched; no Kaggle score entered.
+
+`r2r_ce.py`, `r2r_apply.py` and `pod_r2r.sh` (a cross-encoder that reads the query reviews and a train product's
+reviews together, for the same re-ordering step; `R2R=...` in the driver) are an experiment of the last day and are not
+part of the submitted system.
 
 ## 0. What is where
 
