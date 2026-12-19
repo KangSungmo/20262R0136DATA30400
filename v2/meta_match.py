@@ -14,6 +14,11 @@ all five train reviews of the candidate:
 
     M(query, product) = sum of weight_k * feature_k
 
+--feats plus adds four features of the same kind: review length (log characters, kernel width 0.7) and three whole-bag
+distances between the query's and the product's review dates (median, first, last).  plus + lam 1.5 was chosen in the
+seen-world simulation (+0.8pt over base + lam 1.0, better in every split) and on the label-free check of mode proxy; the
+weights are again fitted on train data only (ridge 0.01; all ten weights positive).
+
 Weights: fitted on TRAIN DATA ONLY (mode fit).  A train product's five reviews are split 3 + 2 (and 2 + 3): one part plays
 the query, the other part the "known reviews"; the wrong candidates are 15 other train products of the same leaf category,
 known through as many reviews.  A conditional logit (softmax inside the group of 16) gives the six weights.  No test data,
@@ -46,24 +51,28 @@ import numpy as np
 from scipy.optimize import minimize
 from common import ROOT, load_all, load_split
 
-FEATS = ('date_0.25y', 'date_1y', 'date_3y', 'helpful', 'rating', 'verified')
+BASE = ('date_0.25y', 'date_1y', 'date_3y', 'helpful', 'rating', 'verified')
+PLUS = BASE + ('length', 'date_median', 'date_first', 'date_last')
 DATE_BW, HELP_BW, ALPHA, NEG, SEED = (0.25, 1.0, 3.0), 0.5, 2.0, 15, 11
-PARAMS = os.path.join(ROOT, 'v2', 'params', 'meta_match_w.json')
 
 p = argparse.ArgumentParser()
 p.add_argument('mode', choices=['fit', 'apply', 'proxy'])
 p.add_argument('--val', type=int, default=0); p.add_argument('--gate', default=''); p.add_argument('--dump', default='')
 p.add_argument('--w', default='', help='weights json of mode fit (default: fit now on the train products)')
+p.add_argument('--feats', default='base', choices=['base', 'plus'], help='base = the six features above; plus = + the four additions listed in the docstring')
 p.add_argument('--out_w', default=''); p.add_argument('--lam', type=float, default=1.0); p.add_argument('--depth', type=int, default=50)
 p.add_argument('--out', default=''); p.add_argument('--out_dump', default='')
 p.add_argument('--sim', type=int, default=6, help='--val 1: number of random 3 + 2 splits of the seen-world simulation (0 = off)')
 p.add_argument('--controls', type=int, default=0); p.add_argument('--gate_w', type=float, default=1.0); p.add_argument('--margin', type=float, default=2.0)
 args = p.parse_args()
+FEATS = BASE if args.feats == 'base' else PLUS; L2 = 1e-3 if args.feats == 'base' else 1e-2
+PARAMS = os.path.join(ROOT, 'v2', 'params', 'meta_match_w.json' if args.feats == 'base' else 'meta_match_w_plus.json')
 
 
 def bags(qs):
     g = lambda k: np.array([[float(r[k]) for r in q['reviews']] for q in qs])
-    b = {'ts': g('timestamp') / 86400000 / 365.25 + 1970, 'hv': np.log1p(g('helpful_vote')), 'rt': g('rating'), 'vp': g('verified_purchase')}
+    b = {'ts': g('timestamp') / 86400000 / 365.25 + 1970, 'hv': np.log1p(g('helpful_vote')), 'rt': g('rating'), 'vp': g('verified_purchase'),
+         'ln': np.log(np.array([[max(1, len(r['text'])) for r in q['reviews']] for q in qs], dtype=float))}
     assert b['ts'].shape[1] == 5, 'every query must have five reviews'
     return b
 
@@ -94,6 +103,9 @@ def features(tri, Q, K, p0):
     X.append(kde(K['hv'][tri], Q['hv'], HELP_BW))
     X.append(share(K['rt'][tri], Q['rt'], (1, 2, 3, 4, 5), p0['rt']))
     X.append(share(K['vp'][tri], Q['vp'], (0, 1), p0['vp']))
+    if FEATS is PLUS:
+        t = K['ts'][tri]; bag = lambda f: -np.abs(f(t, 2) - f(Q['ts'], 1)[:, None])
+        X += [kde(K['ln'][tri], Q['ln'], 0.7), bag(np.median), bag(np.min), bag(np.max)]
     return np.stack(X, 2)
 
 
@@ -101,9 +113,9 @@ def priors(B):
     return {'rt': [float((B['rt'] == v).mean()) for v in (1, 2, 3, 4, 5)], 'vp': [float((B['vp'] == v).mean()) for v in (0, 1)]}
 
 
-def clogit(X, l2=1e-3):
+def clogit(X, l2=None):
     """conditional logit, the right candidate is column 0"""
-    n = len(X)
+    n = len(X); l2 = L2 if l2 is None else l2
 
     def nll(w):
         s = X @ w; m = s.max(1, keepdims=True); lse = m[:, 0] + np.log(np.exp(s - m).sum(1))
@@ -187,8 +199,8 @@ if args.mode == 'fit':
     w, info = fit_weights(KB, cats)
     print(f'META_MATCH weights fitted on {len(cats)} train products (' + ' | '.join(info) + ')')
     out = args.out_w or PARAMS
-    json.dump({'features': FEATS, 'weights': [float(x) for x in w], 'fitted_on': f'{len(cats)} train products', 'date_bw': DATE_BW,
-               'helpful_bw': HELP_BW, 'alpha': ALPHA, 'negatives': NEG, 'seed': SEED}, open(out, 'w'), indent=1)
+    json.dump({'features': FEATS, 'feats': args.feats, 'weights': [float(x) for x in w], 'fitted_on': f'{len(cats)} train products', 'date_bw': DATE_BW,
+               'helpful_bw': HELP_BW, 'alpha': ALPHA, 'l2': L2, 'negatives': NEG, 'seed': SEED}, open(out, 'w'), indent=1)
     print('META_MATCH wrote', out, dict(zip(FEATS, np.round(w, 4)))); raise SystemExit
 
 G = np.load(args.gate); N = len(G['cands']); assert (G['qidx'] == np.arange(N)).all() and len(qs) == N, 'the gate file does not match the query file'
@@ -216,7 +228,7 @@ assert (k0 == k1).all() and (np.where(k0, -1, np.take_along_axis(C, order, 1)) =
 chg = np.array([len(set(a) - set(b)) for a, b in zip(top.tolist(), top0.tolist())])
 was = np.zeros(C.shape, int); was[ar[:, None], order] = np.arange(C.shape[1])[None, :]              # old position of every column
 src = np.take_along_axis(was, new[:, :10], 1); ent = (src >= 10) & k1[:, :10]
-print(f'META_MATCH lam {args.lam} depth {args.depth} | {N} queries | train products in the top-10 {k1[:, :10].mean():.4f} (unchanged) | '
+print(f'META_MATCH feats {args.feats} lam {args.lam} depth {args.depth} | {N} queries | train products in the top-10 {k1[:, :10].mean():.4f} (unchanged) | '
       f'queries with a new product in the top-10 {int((chg > 0).sum())} ({(chg > 0).mean():.3f}), products {int(chg.sum())} '
       f'(from positions 11-20: {int((ent & (src < 20)).sum())}, from 21-50: {int((ent & (src >= 20)).sum())}) | first place changed {np.mean(top[:, 0] != top0[:, 0]):.3f}')
 
@@ -257,8 +269,9 @@ if args.val:
             f'{lo + 1}-{hi}: {np.mean((a >= lo) & (a < hi)):.3f} of queries, in the top-10 after {np.mean(b[(a >= lo) & (a < hi)] < 10):.2f}'
             for lo, hi in ((0, 7), (7, 10), (10, 15), (15, 20), (20, 50))))
         if args.controls:
-            wd = W.copy(); wd[3:] = 0
-            line('dates only (same weights)', w=wd)
+            if args.feats == 'base':
+                wd = W.copy(); wd[3:] = 0
+                line('dates only (same weights)', w=wd)
             line('CONTROL metadata scores shuffled among the train candidates', mode='shuffled')
             line('CONTROL answer known through another product\'s reviews', mode='wrong_reviews')
 
