@@ -262,6 +262,7 @@ fi
 if has lwx && [ "$ROLE" = main ]; then
   echo "== lwx on the top-20 $(date)"
   [ -f $P/era_dump.npz ] || python pod_io.py pull pred_test_$ARM/era_dump.npz || fail "no $P/era_dump.npz: run the stage seen first"
+  [ -f $O/train_cross_top50.npz ] || python pod_io.py pull train_cross_top50.npz || fail "train_cross_top50.npz (listwise_rerank.py reads it at start, also when it only scores)"
   [ -f $P/lwx_scores.npz ] || QUERIES=$Q python listwise_rerank.py --tag lwx --score_dump $P/era_dump.npz --score_out $P/lwx_scores.npz \
     --score_k 20 --eval_perms 2 2>&1 | grep --line-buffered -E "^LW|Traceback|Error|assert" | awk 'NR<4 || NR%25==0'
   [ -f $P/lwx_scores.npz ] || fail "lwx scoring"
@@ -350,6 +351,7 @@ if has lwl && [ -n "${LW_LARGE:-}" ] && [ "$ROLE" = main ]; then
   echo "== lwl: large listwise $LT ($LB, $LRV/$LCD tokens) on the top-20 of $GN $(date)"
   for f in era_dump.npz $GN.npz; do [ -f $P/$f ] || python pod_io.py pull pred_test_$ARM/$f || fail "no $P/$f: run the stage gate first"; done
   for f in lw_$LT/weights.pt $LIN/weights.pt; do [ -f $O/$f ] || python pod_io.py pull $f || fail "weights $f"; done
+  [ -f $O/train_cross_top50.npz ] || python pod_io.py pull train_cross_top50.npz || fail "train_cross_top50.npz (listwise_rerank.py reads it at start, also when it only scores)"
   [ -f $LF ] || QUERIES=$Q python listwise_rerank.py --tag $LT --backbone $LB --init $O/$LIN/weights.pt --rev_len $LRV --cand_len $LCD --k 20 \
     --cross_layers 2 --score_dump $P/$GN.npz --score_out $LF --score_k 20 --eval_perms ${LW_PERMS:-2} 2>&1 \
     | grep --line-buffered -E "^LW|Traceback|Error|assert" | awk 'NR<4 || NR%25==0'
