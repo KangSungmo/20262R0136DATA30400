@@ -41,6 +41,10 @@
 #            scores its parts and pushes them. Example, two pods, two BEs, large CE over 50:
 #              pod 1: ARM=x_mbL5_mbmL5 ENS="mbL5 mbmL5" BE_TRAIN=mbL5 SHARD=0/2 STAGES="be predict seen gate" CE_GATE="ceL:joe32140/ModernBERT-large-msmarco" bash pod_test_large.sh
 #              pod 2: ROLE=helper ARM=x_mbL5_mbmL5 ENS="mbL5 mbmL5" BE_TRAIN=mbmL5 SHARD=1/2 STAGES="be predict gate" CE_GATE="ceL:joe32140/ModernBERT-large-msmarco" bash pod_test_large.sh
+#   stage lwl (run it after the gate, e.g. STAGES="lwl" on any pod: the gate files come from pod-io): a LARGE listwise
+#            reranker (pod_lw_large.sh) on the top-20 AFTER the gate.  LW_LARGE="tag:backbone:rev_len:cand_len:init_ce"
+#            (pod-io: lw_<tag>/weights.pt, <init_ce>/weights.pt)   LW_W="0.1 0.25" (one pair of files per weight)   LW_PERMS (2)
+#            -> submission_<ARM>_<gate name>_<tag>_w<W>_matched.csv / _raw.csv   (gate + W * sd * z20(listwise))
 # log /workspace/logs/test_large_<ARM>.log ; result lines TEST_LARGE_RESULT ... ; last line "TEST_LARGE DONE".
 set -uo pipefail
 export PYTHONUNBUFFERED=1
@@ -54,6 +58,7 @@ if [ -z "${POD_INNER:-}" ]; then
   if [ "${FORCE:-0}" != 1 ] && pgrep -f "[d]ense_train.py|[c]ross_rerank.py|[l]istwise_rerank.py|[c]e_retrain.py" > /dev/null; then
     echo "a GPU job is already running on this pod (FORCE=1 starts anyway):"; pgrep -af "[d]ense_train.py|[c]ross_rerank.py|[l]istwise_rerank.py|[c]e_retrain.py"; exit 1; fi
   export ARM ENS=${ENS:-} BE_TRAIN=${BE_TRAIN:-} ROLE=${ROLE:-main} SHARD=${SHARD:-0/1} CE_GATE=${CE_GATE:-} CE_END=${CE_END:-} STAGES="${STAGES:-be predict seen lwx ce}"
+  export LW_LARGE=${LW_LARGE:-} LW_W="${LW_W:-0.1 0.25}"
   [ -f $LOG ] && cp $LOG $LOG.$(date +%m%d_%H%M%S)
   POD_INNER=1 setsid nohup bash "$0" >> $LOG 2>&1 < /dev/null &
   sleep 1; echo "started (pid $!), log: $LOG"; echo "watch: tail -f $LOG     (Ctrl+C leaves the job running; done = TEST_LARGE DONE)"
@@ -334,6 +339,32 @@ if has gate && [ -n "${CE_GATE:-}" ]; then
     done
     push $P/${GN%_lwx}.npz
   fi
+fi
+
+# ---- lwl: a large listwise reranker on the top-20 AFTER the gate (extra files next to the gate-only ones) ----
+if has lwl && [ -n "${LW_LARGE:-}" ] && [ "$ROLE" = main ]; then
+  IFS=: read LT LB LRV LCD LIN <<< "$LW_LARGE"
+  [ -n "${LIN:-}" ] || fail "LW_LARGE=tag:backbone:rev_len:cand_len:init_ce, got $LW_LARGE"
+  GNAME=""; for SPECC in ${CE_GATE:-}; do TG=${SPECC%%:*}; [ "${GATE_TTA:-0}" = 1 ] && TG=${TG}tta; GNAME=${GNAME:+${GNAME}_and_}$TG; done
+  GN=gate_${GNAME}_w${GATE_W:-0.75}; LF=$P/${GN}_$LT.npz
+  echo "== lwl: large listwise $LT ($LB, $LRV/$LCD tokens) on the top-20 of $GN $(date)"
+  for f in era_dump.npz $GN.npz; do [ -f $P/$f ] || python pod_io.py pull pred_test_$ARM/$f || fail "no $P/$f: run the stage gate first"; done
+  for f in lw_$LT/weights.pt $LIN/weights.pt; do [ -f $O/$f ] || python pod_io.py pull $f || fail "weights $f"; done
+  [ -f $LF ] || QUERIES=$Q python listwise_rerank.py --tag $LT --backbone $LB --init $O/$LIN/weights.pt --rev_len $LRV --cand_len $LCD --k 20 \
+    --cross_layers 2 --score_dump $P/$GN.npz --score_out $LF --score_k 20 --eval_perms ${LW_PERMS:-2} 2>&1 \
+    | grep --line-buffered -E "^LW|Traceback|Error|assert" | awk 'NR<4 || NR%25==0'
+  [ -f $LF ] || fail "large listwise scoring of the gated top-20"
+  push $LF
+  REFL=""; [ -f $P/lwx_scores.npz ] && REFL="--lwx $P/lwx_scores.npz"
+  for WL in ${LW_W:-0.1 0.25}; do
+    for MS in 1 0; do
+      NM=$O/submission_${ARM}_${GN}_${LT}_w${WL}_$([ $MS = 1 ] && echo matched || echo raw).csv
+      QUERIES=$Q python ce_gate.py final --dump $P/era_dump.npz --gated $P/$GN.npz --glwx $LF --w_lw $WL $REFL --match_share $MS ${GOLD:+--gold $GOLD} --out $NM \
+        | grep -E "^CE_GATE" || fail "final file with the large listwise ($NM)"
+      echo "TEST_LARGE_RESULT BE $ARM + large CE before the top-20 ($GNAME) + large listwise $LT (w $WL), $([ $MS = 1 ] && echo 'train-product share held' || echo 'raw'): $NM ($(wc -l < $NM) lines)"
+      push $NM
+    done
+  done
 fi
 
 # ---- how different are the files from each other (no labels): shared items in the top-10, same top-1 ----
