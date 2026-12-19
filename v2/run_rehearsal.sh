@@ -8,7 +8,7 @@
 # and the era step runs with --holdout_val 1.
 set -euo pipefail
 cd "$(dirname "$0")"
-O=$(cd ../v2_outputs && pwd)
+O=${ROOT_O:-$(cd ../v2_outputs && pwd)}; export ROOT_O=$O OUT_DIR=$O
 : "${CROSS_CKPT:?set CROSS_CKPT=/abs/path/to/cross weights}"
 TAG=${TAG:-reh}
 STAGE1_PARAMS=${STAGE1_PARAMS:-$O/fuse_params_rr01_stage1.json}

@@ -7,7 +7,7 @@
 #   QUERIES=/abs/path/queries.json NAME=myrun CROSS_CKPT=/abs/path/cross_weights.pt bash v2/job.sh pred_myrun bash predict.sh
 #
 # Required env:  QUERIES, CROSS_CKPT
-# Optional env:  CUT_ERA (kde|pred)   LAM_CUT (0.7; era-aware choice of the cross-encoder candidates inside the stage-1 top-100, 0 = plain
+# Optional env:  CUT_ERA (known|kde|pred), CUT_FEAT (median|kde), CUT_CAL (1|0)   LAM_CUT (0.7; era-aware choice of the cross-encoder candidates inside the stage-1 top-100, 0 = plain
 #                top-N)   HOLDOUT_VAL (1 only when the query file is the val split)   CROSS_REUSE (earlier cross npz
 #                of the SAME query file: pairs scored there are copied)
 #                NAME (default: query file name)   DENSE_MODEL (saved bi-encoder dir)   DENSE_DOC (npz with that
@@ -17,7 +17,7 @@
 # GPU: bi-encoder ~1 min per 2k queries, cross-encoder ~15 min per 1k queries on an L4.
 set -euo pipefail
 cd "$(dirname "$0")"
-ROOT_O=$(cd ../v2_outputs && pwd)
+ROOT_O=${ROOT_O:-$(cd ../v2_outputs && pwd)}   # ROOT_O=/abs/dir overrides where v2_outputs lives
 : "${QUERIES:?set QUERIES=/abs/path/to/queries.json}"
 : "${CROSS_CKPT:?set CROSS_CKPT=/abs/path/to/cross weights}"
 NAME=${NAME:-$(basename "$QUERIES" .json)}
@@ -26,9 +26,11 @@ DENSE_DOC=${DENSE_DOC-$ROOT_O/dense_val_rr01.npz}
 STAGE1_PARAMS=${STAGE1_PARAMS:-$ROOT_O/fuse_params_rr01_stage1.json}
 FINAL_PARAMS=${FINAL_PARAMS:-$ROOT_O/fuse_params_final.json}
 TOPN=${TOPN:-50}
-ERA_ARGS=${ERA_ARGS:---known 1 --known_feat kde --lam 1.0 --lam_known 1.0}
+ERA_ARGS=${ERA_ARGS:---known 1 --known_feat median --lam 1.0 --lam_known 1.0 --era_cal 1}
 LAM_CUT=${LAM_CUT:-0.7}
-CUT_ERA=${CUT_ERA:-kde}   # kde | pred : era source of the candidate cut (see era_rerank.py --cut_era)
+# date match used by the candidate cut = the one of the final date step (median of the known train-review dates,
+# calibrated estimate for the rest). Kaggle A/B 12-11: +0.57pt (with seen-review feature) / +0.99pt (without).
+CUT_ERA=${CUT_ERA:-known}; CUT_FEAT=${CUT_FEAT:-median}; CUT_CAL=${CUT_CAL:-1}
 POOL=${POOL:-100}
 HOLD=""; [ "${HOLDOUT_VAL:-0}" = 1 ] && HOLD="--holdout_val 1"
 P=$ROOT_O/pred_$NAME
@@ -53,7 +55,7 @@ if [ ! -f "$P/test_cands.npz" ]; then
     --save_cands $TOPN --save_union "$P/union_stage1.npz" --out "$P/submission_stage1.csv"
   if [ "$LAM_CUT" != 0 ]; then
     mv "$P/test_cands.npz" "$P/test_cands_plain.npz"
-    python era_rerank.py --union "$P/union_stage1.npz" --mode test --queries "$QUERIES" --known 1 --known_feat kde $HOLD \
+    python era_rerank.py --union "$P/union_stage1.npz" --mode test --queries "$QUERIES" --known 1 --known_feat $CUT_FEAT --era_cal $CUT_CAL $HOLD \
       --cut_out "$P/test_cands_tmp.npz" --pool $POOL --topk $TOPN --lam_cut $LAM_CUT --cut_era $CUT_ERA --era_out "$P/era_cut" 2>&1 | tee "$P/era_cut.log" | grep -E "^ERA|wrote|queries from|Traceback|Error"
     mv "$P/test_cands_tmp.npz" "$P/test_cands.npz"
   fi

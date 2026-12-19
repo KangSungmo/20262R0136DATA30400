@@ -32,7 +32,7 @@ p.add_argument('--cut_out', default='', help='CUT MODE (before the cross-encoder
                'top --pool, re-score by z(stage-1) + --lam_cut * era, write the top --topk as a candidate file for '
                'cross_rerank.py and stop. lam_cut 0 = plain stage-1 top-K')
 p.add_argument('--pool', type=int, default=100)
-p.add_argument('--cut_era', default='kde', choices=['kde', 'pred'], help='cut mode: kde = known train-review dates for '
+p.add_argument('--cut_era', default='kde', choices=['kde', 'pred', 'known'], help='cut mode: kde = known train-review dates for '
                'train products (as in the rerank); pred = predicted era for EVERY product (a train product whose '
                'known dates are far from the query can then not be cut before the cross-encoder sees it)')
 p.add_argument('--lam_cut', type=float, default=0.7)
@@ -94,12 +94,17 @@ num = np.log1p(np.c_[ln('title'), ln('features'), ln('description')]); num = (nu
 X = hstack([Xw, Xc, csr_matrix(num)]).tocsr()
 y = np.median(TS_tr, 1)
 fi = np.where(fit)[0]
+# The ridge is solved iteratively (sparse conjugate gradient). With scikit-learn's default tolerance (1e-4) the stopping
+# point depends on rounding (thread count, numpy/BLAS build), and the tree stack + per-item scale bins of --era_cal turn
+# that into a different top-1 for ~2% of the queries (same Kaggle score, but not the same file). A tight tolerance makes
+# the estimate the same on every run. ERA_RIDGE_LEGACY=1 gives the old solver settings.
+RIDGE_KW = {} if os.environ.get('ERA_RIDGE_LEGACY') == '1' else dict(solver='sparse_cg', tol=1e-9, max_iter=5000)
 def fit_predict(F, alpha):
     """5-fold out-of-fold predictions for the fit products + a full model's predictions for every item"""
     o_ = np.zeros(len(fi))
     for a, b in KFold(5, shuffle=True, random_state=42).split(fi):
-        o_[b] = Ridge(alpha=alpha).fit(F[q_item[fi[a]]], y[fi[a]]).predict(F[q_item[fi[b]]])
-    return o_, Ridge(alpha=alpha).fit(F[q_item[fi]], y[fi]).predict(F)
+        o_[b] = Ridge(alpha=alpha, **RIDGE_KW).fit(F[q_item[fi[a]]], y[fi[a]]).predict(F[q_item[fi[b]]])
+    return o_, Ridge(alpha=alpha, **RIDGE_KW).fit(F[q_item[fi]], y[fi]).predict(F)
 
 
 def report(nm, p_):
@@ -215,14 +220,15 @@ else:
         L_known[st:st + 512] = (ll * w_).sum(2) / np.maximum(w_.sum(2), 1) + np.log(2 * b_rand)
     L_known[no_date] = 0.0
 if args.cut_out:
-    assert args.known_feat == 'kde' or args.cut_era == 'pred', '--cut_era kde needs --known_feat kde'
+    # known = known train-review dates in the form given by --known_feat (median or kde), estimate for the rest
+    assert args.cut_era != 'kde' or args.known_feat == 'kde', '--cut_era kde needs --known_feat kde'
     assert np.isfinite(Bk).all(), 'a query has fewer than --pool candidates'
     ERA = L_pred if args.cut_era == 'pred' else np.where(kn, L_known, L_pred)
     oc = np.argsort(-(Z + args.lam_cut * ERA), 1)[:, :args.topk]
     newc = np.take_along_axis(Ck, oc, 1)
     plain = Ck[:, :args.topk]
     changed = np.mean([len(set(a) - set(b)) for a, b in zip(newc.tolist(), plain.tolist())]) / args.topk
-    print(f'ERA_CUT pool {K} -> top-{args.topk}, lam_cut {args.lam_cut}, era source {args.cut_era}: {changed:.3f} of the candidates differ from the plain '
+    print(f'ERA_CUT pool {K} -> top-{args.topk}, lam_cut {args.lam_cut}, era source {args.cut_era} (known_feat {args.known_feat}, era_cal {args.era_cal}): {changed:.3f} of the candidates differ from the plain '
           f'stage-1 top-{args.topk}; train products among them {np.take_along_axis(kn, oc, 1).mean():.3f} (plain {kn[:, :args.topk].mean():.3f})')
     if 'gold' in U.files and (U['gold'] >= 0).any():
         g_ = U['gold'][:, None]
