@@ -45,6 +45,10 @@
 #            reranker (pod_lw_large.sh) on the top-20 AFTER the gate.  LW_LARGE="tag:backbone:rev_len:cand_len:init_ce"
 #            (pod-io: lw_<tag>/weights.pt, <init_ce>/weights.pt)   LW_W="0.1 0.25" (one pair of files per weight)   LW_PERMS (2)
 #            -> submission_<ARM>_<gate name>_<tag>_w<W>_matched.csv / _raw.csv   (gate + W * sd * z20(listwise))
+#   stage time (after lwl, CPU only, ~1 min; STAGES="time" with the same CE_GATE / GATE_TTA / LW_LARGE / LW_W settings):
+#            review-time profile step (time_profile.py): products without a train review inside the final top-20 are
+#            re-sorted with  + TIME_W (0.30) * (time-profile score - date term); train products keep their slots.
+#            -> submission_<ARM>_<gate name>_<tag>_w<W>_time<TIME_W>_matched.csv / _raw.csv
 # log /workspace/logs/test_large_<ARM>.log ; result lines TEST_LARGE_RESULT ... ; last line "TEST_LARGE DONE".
 set -uo pipefail
 export PYTHONUNBUFFERED=1
@@ -364,6 +368,24 @@ if has lwl && [ -n "${LW_LARGE:-}" ] && [ "$ROLE" = main ]; then
       QUERIES=$Q python ce_gate.py final --dump $P/era_dump.npz --gated $P/$GN.npz --glwx $LF --w_lw $WL $REFL --match_share $MS ${GOLD:+--gold $GOLD} --out $NM \
         | grep -E "^CE_GATE" || fail "final file with the large listwise ($NM)"
       echo "TEST_LARGE_RESULT BE $ARM + large CE before the top-20 ($GNAME) + large listwise $LT (w $WL), $([ $MS = 1 ] && echo 'train-product share held' || echo 'raw'): $NM ($(wc -l < $NM) lines)"
+      push $NM
+    done
+  done
+fi
+
+# ---- time: review-time profile step on the final top-20 (after the large listwise; CPU) ----
+if has time && [ -n "${LW_LARGE:-}" ] && [ "$ROLE" = main ]; then
+  IFS=: read LT LB LRV LCD LIN <<< "$LW_LARGE"
+  GNAME=""; for SPECC in ${CE_GATE:-}; do TG=${SPECC%%:*}; [ "${GATE_TTA:-0}" = 1 ] && TG=${TG}tta; GNAME=${GNAME:+${GNAME}_and_}$TG; done
+  GN=gate_${GNAME}_w${GATE_W:-0.75}; LF=$P/${GN}_$LT.npz; TW=${TIME_W:-0.30}
+  echo "== time: review-time profile step (weight $TW) after $GN + $LT $(date)"
+  for f in era_dump.npz $GN.npz ${GN}_$LT.npz; do [ -f $P/$f ] || python pod_io.py pull pred_test_$ARM/$f || fail "no $P/$f: run the stages gate and lwl first"; done
+  for WL in ${LW_W:-0.1 0.25}; do
+    for MS in 1 0; do
+      NM=$O/submission_${ARM}_${GN}_${LT}_w${WL}_time${TW}_$([ $MS = 1 ] && echo matched || echo raw).csv
+      QUERIES=$Q python time_profile.py --gate $P/$GN.npz --lw $LF --w_lw $WL $([ $MS = 1 ] && echo "--ref_dump $P/era_dump.npz" || echo "--const 0") \
+        --weight $TW --out $NM | grep -E "^TIME_PROFILE" || fail "time-profile step ($NM)"
+      echo "TEST_LARGE_RESULT ... + large listwise $LT (w $WL) + time profile ($TW), $([ $MS = 1 ] && echo 'train-product share held' || echo 'raw'): $NM ($(wc -l < $NM) lines)"
       push $NM
     done
   done
