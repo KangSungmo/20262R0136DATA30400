@@ -2,7 +2,7 @@
 
 Given five reviews of an unknown product, rank the 50,000 catalog products (Recall@10).
 
-## 🚀 How to reproduce
+## 🪂🚀 How to reproduce
 
 Pick the row that fits. Each one is **one script**, run from the repository root after `git clone`. ✅ and 🏋️ install the
 requirements and download what they need by themselves.
@@ -10,7 +10,7 @@ requirements and download what they need by themselves.
 | | You want | Run this | Needs | Time |
 |---|---|---|---|---|
 | ⚡ | **Quick check, no GPU**: the code gives the submitted file byte for byte | `bash reproduce_check.sh` | a CPU and `pip install -r requirements.txt` | 2 min |
-| ✅ | **Inference only**: released weights -> submission file | `bash reproduce_inference.sh` | one 80 GB GPU (NVIDIA H100), internet | about 3 h |
+| 🏎️ | **Inference only**: released weights -> submission file | `bash reproduce_inference.sh` | one 80 GB GPU (NVIDIA H100), internet | about 3 h |
 | 🏋️ | **Training included**: train the models, then the same inference | `nohup bash reproduce_train.sh > train.log 2>&1 &` | one 80 GB GPU (NVIDIA H100), internet | about 10 h |
 
 * **Result** of ✅ and 🏋️:
