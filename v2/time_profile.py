@@ -36,6 +36,7 @@ p.add_argument('--gate', required=True); p.add_argument('--lw', default=''); p.a
 p.add_argument('--share_target', type=float, default=-1.0); p.add_argument('--ref_dump', default=''); p.add_argument('--const', type=float, default=0.0)
 p.add_argument('--weight', type=float, default=0.30); p.add_argument('--val', type=int, default=0); p.add_argument('--gold', default='')
 p.add_argument('--out', default=''); p.add_argument('--out_top10', default='')
+p.add_argument('--out_dump', default='', help='npz with the 20 products of every query, their scores and the final top-10')
 args = p.parse_args()
 F = np.float32; SEED = 3; K = 20
 z = lambda a: (a - a.mean(1, keepdims=True)) / (a.std(1, keepdims=True) + 1e-9)
@@ -169,6 +170,9 @@ if args.gold:
 print(msg)
 if args.out_top10:
     np.savez(args.out_top10, top10=top, qidx=G['qidx'])
+if args.out_dump:                                 # item / score / seen / time_delta: the 20 in the order of the first ranking
+    np.savez(args.out_dump, qidx=G['qidx'], item=item, score=score, score_raw=score - c * seen, seen=seen, const=c,
+             time_delta=delta, weight=args.weight, top10=top, top10_pos=ix)
 if args.out:
     ids = [x['item_id'] for x in cat]
     with open(args.out, 'w', newline='') as f:
