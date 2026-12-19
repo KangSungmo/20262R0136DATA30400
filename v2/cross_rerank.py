@@ -22,6 +22,10 @@ p.add_argument('--out', default='')
 p.add_argument('--shard', default='', help='k/n: score only every n-th pair (from position k) of the length-sorted list, '
                'so n machines split the work evenly; merge with cross_merge.py')
 p.add_argument('--reuse', default='', help='earlier *_cross.npz: pairs already scored there are copied, not recomputed')
+p.add_argument('--rev_reviews', type=int, default=0, help='1: the reviews are joined in REVERSE order (the last review first). '
+               'With longest_first truncation the tail of the review side is cut, so the two orders show the model different reviews')
+p.add_argument('--only_trunc', type=int, default=0, help='1: score only the pairs whose REVIEW side is truncated at --max_len '
+               '(the others keep done=False); with --rev_reviews 1 this is the extra pass of ce_tta.py')
 p.add_argument('--save_vec', type=int, default=0, help='1: also save the 768-d pooled pair vector of every pair '
                '(fp16 memmap <out>_vecs.npy, shape (queries, topn, 768)) for heads trained on top (moe_train.py)')
 args = p.parse_args()
@@ -74,7 +78,8 @@ model.to(dev).eval()
 
 z = np.load(args.cands)
 splits, qidx, cands = z['split'], z['qidx'], z['cands'][:, :args.topn]
-rev = lambda s, i: f' {tok.sep_token} '.join(r['text'].strip() for r in (train if s == 'train' else test)[i]['reviews'])
+_ord = (lambda rs: rs[::-1]) if args.rev_reviews else (lambda rs: rs)
+rev = lambda s, i: f' {tok.sep_token} '.join(r['text'].strip() for r in _ord((train if s == 'train' else test)[i]['reviews']))
 scores = np.zeros(cands.shape, np.float32)
 out = args.out or args.cands.replace('_cands.npz', '_cross.npz')
 if args.shard:
@@ -114,6 +119,18 @@ for r in range(len(qidx)):
         else:
             scores[r, k] = v
             done_m[r, k] = True
+if args.only_trunc:
+    # longest_first: tokens are removed one at a time from the currently longer side. With T = max_len - 3 special tokens the
+    # review side (a tokens) loses its tail exactly when a + b > T and a > T/2 (b = product tokens).
+    T = args.max_len - 3
+    ntok = lambda texts: np.array([len(x) for i in range(0, len(texts), 2000)
+                                   for x in tok(texts[i:i + 2000], add_special_tokens=False)['input_ids']])
+    qa = ntok([rev(splits[r], qidx[r]) for r in range(len(qidx))])
+    ud = np.unique(cands); db = dict(zip(ud.tolist(), ntok([CAT_TEXTS[c] for c in ud]).tolist()))
+    n0 = len(pairs)
+    pairs = [(r, k) for r, k in pairs if qa[r] + db[int(cands[r, k])] > T and qa[r] > T / 2]
+    print(f'only_trunc: {len(pairs)} of {n0} pairs have a truncated review side ({len(pairs) / max(n0, 1):.3f}); '
+          f'queries with more than {T // 2} review tokens: {(qa > T / 2).mean():.3f}')
 print('pairs to score', len(pairs), 'reused', cands.size - len(pairs))
 # length bucketing: sort pairs by rough char length to minimise padding
 lens = np.array([len(rev(splits[r], qidx[r])) + len(CAT_TEXTS[cands[r, k]]) for r, k in pairs])

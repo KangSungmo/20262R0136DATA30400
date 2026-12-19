@@ -50,7 +50,8 @@ def share_const(score, kn, k, target):
 p = argparse.ArgumentParser()
 p.add_argument('cmd', choices=['gate', 'eval'])
 p.add_argument('--dump', required=True, help='era_rerank.py --dump of the ranking after the date step (50 candidates)')
-p.add_argument('--ce', default='', help='gate: cross_rerank.py scores of the new CE on the 50 candidates of the dump')
+p.add_argument('--ce', nargs='*', default=[], help='gate: cross_rerank.py scores of the new CE on the 50 candidates of the dump; '
+               'several files = several CEs, the mean of their z50 scores is used (equal weights)')
 p.add_argument('--w', type=float, default=0.75)
 p.add_argument('--match_share', type=int, default=1)
 p.add_argument('--lwx', default='', help='eval: listwise scores of the ORIGINAL top-20 (reference ranking)')
@@ -67,17 +68,19 @@ if args.cmd == 'gate':
     o, (C, Pr, kn) = ranked(D)
     Pr = Pr.astype(np.float64); kn = kn.astype(bool)
     assert np.isfinite(Pr).all(), 'the dump holds non-finite scores'
-    X = np.load(args.ce)
-    assert (X['qidx'] == D['qidx']).all(), 'query order of the CE scores differs from the dump'
-    ce = np.full(C.shape, np.nan)
-    for i in range(C.shape[0]):
-        m = {int(c): float(s) for c, s, d in zip(X['cands'][i], X['scores'][i], X['done'][i]) if d}
-        ce[i] = [m.get(int(c), np.nan) for c in C[i]]
-    miss = np.isnan(ce)
-    print(f'CE_GATE candidates without a new-CE score: {int(miss.sum())} of {ce.size} (they get the lowest score of their query)')
-    assert miss.mean() <= 0.10, 'too many candidates without a score: the CE file is from another candidate list'
-    ce = np.where(miss, np.nanmin(ce, 1, keepdims=True), ce)
-    G = Pr + args.w * Pr.std(1, keepdims=True) * z(ce)
+    zs = []
+    for f in args.ce:
+        X = np.load(f)
+        assert (X['qidx'] == D['qidx']).all(), 'query order of the CE scores differs from the dump'
+        ce = np.full(C.shape, np.nan)
+        for i in range(C.shape[0]):
+            m = {int(c): float(s) for c, s, d in zip(X['cands'][i], X['scores'][i], X['done'][i]) if d}
+            ce[i] = [m.get(int(c), np.nan) for c in C[i]]
+        miss = np.isnan(ce)
+        print(f'CE_GATE {f}: candidates without a score: {int(miss.sum())} of {ce.size} (they get the lowest score of their query)')
+        assert miss.mean() <= 0.10, 'too many candidates without a score: the CE file is from another candidate list'
+        zs.append(z(np.where(miss, np.nanmin(ce, 1, keepdims=True), ce)))
+    G = Pr + args.w * Pr.std(1, keepdims=True) * np.mean(zs, 0)
     sh = lambda s, k: np.take_along_axis(kn, np.argsort(-s, 1, kind='stable')[:, :k], 1).mean()
     s20, g20 = sh(Pr, 20), sh(G, 20)
     c = share_const(G, kn, 20, s20) if args.match_share else 0.0

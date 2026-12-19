@@ -4,6 +4,8 @@
 #   CHAIN=B bash pod_chain_1219.sh   large CE before lwx on the existing arm mbL ; large MS MARCO-start BE at 512 (arm mbmL5) ;
 #                                    the two 512 BEs as one through the whole pipeline + large CE ; arm mbL re-encoded at 512
 #   CHAIN=C bash pod_chain_1219.sh   large CE trained from the raw MLM checkpoint (ceLr) -> before lwx on arm mbL
+#   CHAIN=A2 / CHAIN=C2              inference-only extras after A / C: review-order averaging of the large CE, 512-trained BE
+#                                    at 256, both large CEs + their pair on the best arm (file /workspace/best_arm, default mbL5)
 # log /workspace/logs/chain_<X>.log (one line per step; each step has its own log) ; last line "CHAIN <X> DONE".
 set -uo pipefail
 export PYTHONUNBUFFERED=1
@@ -42,6 +44,13 @@ case $CHAIN in
      step be_xlen_mbLi512 ARM=mbL DLEN=512 bash pod_be_xlen.sh ;;
   C) step ce_new_ceLr TAG=ceLr BACKBONE=answerdotai/ModernBERT-large EPOCHS=1 LR=1e-5 MICRO=2 ACCUM=2 bash pod_ce_new.sh
      step gate_mbL_ceLr ARM=mbL CE=ceLr:answerdotai/ModernBERT-large bash pod_gate.sh ;;
+  # inference-only extras (no training), run after the chain of the same pod has ended:
+  A2) # review-order averaging of the large CE on the 512 arm, then the 512-trained BE reading 256 tokens at inference
+     step gate_mbL5_ceL_tta ARM=mbL5 CE=$CEL TTA=1 GATE_NAME=tta bash pod_gate.sh
+     step be_xlen_mbL5i256 ARM=mbL5 DLEN=256 bash pod_be_xlen.sh ;;
+  C2) # both large CEs (MS MARCO start, raw MLM start) and their equal-weight pair on the SAME candidates of the best BE arm
+     BEST=$(cat $W/best_arm 2> /dev/null || echo mbL5)
+     step gate_${BEST}_pair ARM=$BEST CE=$CEL CE2=ceLr:answerdotai/ModernBERT-large TTA=${TTA:-0} TTA2=${TTA:-0} GATE_NAME=pair bash pod_gate.sh ;;
   *) echo "unknown chain $CHAIN"; exit 1 ;;
 esac
 echo "CHAIN $CHAIN DONE $(date)"
