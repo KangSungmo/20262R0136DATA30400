@@ -20,6 +20,11 @@ OUT = os.path.abspath(os.environ.get('OUT_DIR', os.path.join(ROOT, 'v2_outputs')
 # POD_IO_TAG picks the release. TAG is honoured only when it names a release, because the pod scripts also use TAG for
 # the listwise model name (TAG=lwx would otherwise point pod_io at a release called lwx).
 TAG = os.environ.get('POD_IO_TAG') or (os.environ.get('TAG') if os.environ.get('TAG') in ('pod-io', 'v1.0', 'work-backup') else 'pod-io')
+# GitHub allows 1000 assets per release. Once the release holds FULL_AT assets, files with a NEW name go to a second draft
+# release (TAG2); a file whose name is already in the first release is still replaced there (its count does not change).
+# pull and list look in both releases.
+TAG2 = os.environ.get('POD_IO_TAG2', 'pod-io2' if TAG == 'pod-io' else '')
+FULL_AT = int(os.environ.get('POD_IO_FULL_AT', 950))
 REPO = os.environ.get('REPO', 'KangSungmo/20262R0136DATA30400')
 API = os.environ.get('GH_API', 'https://api.github.com')
 UPL = os.environ.get('GH_UPLOADS', 'https://uploads.github.com')
@@ -95,22 +100,41 @@ def gh(method, url, body=None, headers=None, data=None, ok=(200, 201, 204)):
         raise RuntimeError(f'{method} {url} -> HTTP {e.code}: {msg}')
 
 
-def release(create):
+def find_release(tag):
     for page in range(1, 6):
         rs = gh('GET', f'{API}/repos/{REPO}/releases?per_page=100&page={page}') or []
         for r in rs:
-            if r.get('tag_name') == TAG:
+            if r.get('tag_name') == tag:
                 if not r.get('draft'):
-                    die(f'release {TAG} is PUBLISHED (public). Turn it back into a draft on GitHub first.')
+                    die(f'release {tag} is PUBLISHED (public). Turn it back into a draft on GitHub first.')
                 return r
         if len(rs) < 100:
             break
+    return None
+
+
+def release(create, tag=None):
+    tag = tag or TAG
+    r = find_release(tag)
+    if r:
+        return r
     if not create:
-        die(f'no release with tag {TAG} on {REPO} (push something first)')
-    say(f'creating DRAFT release {TAG} (private: only people with access to the repo settings see drafts)')
+        die(f'no release with tag {tag} on {REPO} (push something first)')
+    say(f'creating DRAFT release {tag} (private: only people with access to the repo settings see drafts)')
     return gh('POST', f'{API}/repos/{REPO}/releases',
-              {'tag_name': TAG, 'name': f'{TAG}: private work files (DRAFT, never publish)', 'draft': True,
+              {'tag_name': tag, 'name': f'{tag}: private work files (DRAFT, never publish)', 'draft': True,
                'body': 'Work files moved between SageMaker and a rented GPU (v2/pod_io.py). Never publish.'})
+
+
+def all_assets():
+    """name -> asset over the first release and, if it exists, the second one (the newer upload wins)."""
+    have = assets(release(create=False))
+    r2 = find_release(TAG2) if TAG2 else None
+    if r2:
+        for n, x in assets(r2).items():
+            if n not in have or (x.get('updated_at') or '') > (have[n].get('updated_at') or ''):
+                have[n] = x
+    return have
 
 
 def assets(rel):
@@ -140,6 +164,7 @@ def push(paths):
     fcntl.flock(lock, fcntl.LOCK_EX)
     rel = release(create=True)
     have = assets(rel)
+    rel2 = have2 = None
     for p in paths:
         p = os.path.abspath(p)
         if not os.path.isfile(p):
@@ -150,7 +175,11 @@ def push(paths):
         name, size, s = asset_name(r), os.path.getsize(p), sha256(p)
         if size >= 2 * 2**30:
             die(f'{r}: {hsize(size)} is above GitHub\'s 2 GB per-file limit')
-        old = have.get(name)
+        old = have.get(name); tgt = rel
+        if TAG2 and not old and len(have) >= FULL_AT:      # new name, first release nearly full -> second release
+            if rel2 is None:
+                rel2 = release(create=True, tag=TAG2); have2 = assets(rel2)
+            tgt = rel2; old = have2.get(name)
         if old and old['size'] == size and label_sha(old) == s:
             say(f'  {r}: already there, same sha256 ({hsize(size)})'); continue
         if old:
@@ -158,11 +187,11 @@ def push(paths):
         say(f'  {r}: uploading {hsize(size)} sha256 {s[:12]}...')
         q = urllib.parse.urlencode({'name': name, 'label': f'sha256={s}'})
         with open(p, 'rb') as f:
-            a = gh('POST', f'{UPL}/repos/{REPO}/releases/{rel["id"]}/assets?{q}', data=f,
+            a = gh('POST', f'{UPL}/repos/{REPO}/releases/{tgt["id"]}/assets?{q}', data=f,
                    headers={'Content-Type': 'application/octet-stream', 'Content-Length': str(size)})
         if not a or a.get('size') != size:
             die(f'{r}: upload did not finish (size on GitHub {a and a.get("size")}, local {size})')
-        say(f'  {r}: OK')
+        say(f'  {r}: OK' + (f' (release {TAG2})' if tgt is not rel else ''))
     say('POD_IO PUSH OK')
 
 
@@ -185,7 +214,7 @@ def signed_url(asset_id):
 
 
 def pull(names):
-    have = assets(release(create=False))
+    have = all_assets()
     for n in names:
         r = n.strip('/')
         a = have.get(asset_name(r))
@@ -217,9 +246,8 @@ def pull(names):
 
 
 def listing():
-    rel = release(create=False)
-    say(f'release {TAG} (draft={rel.get("draft")}):')
-    for n, a in sorted(assets(rel).items()):
+    say(f'release {TAG}' + (f' + {TAG2}' if TAG2 else '') + ':')
+    for n, a in sorted(all_assets().items()):
         say(f'  {rel_of(n):55s} {hsize(a["size"]):>8s}  sha256 {label_sha(a)[:12]}  {a["updated_at"]}')
 
 
