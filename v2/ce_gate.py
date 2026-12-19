@@ -13,6 +13,12 @@ Why: at the end of the pipeline the new CE can only reorder the 20 candidates th
         [--w 0.75] [--match_share 1]
   python ce_gate.py eval --dump <era_dump.npz> --lwx <lwx scores of the original top-20> --gated <gated dump.npz>
         --glwx <lwx scores of the gated top-20> [--w_lw 0.5 ...] [--match_share 1] [--gold e2e_gold.npz] [--out sub.csv]
+  python ce_gate.py final --dump <era_dump.npz> --gated <gated dump.npz> --out sub.csv [--glwx <lwx scores of the gated
+        top-20> --w_lw 0.5] [--lwx <lwx scores of the original top-20>] [--match_share 1] [--gold e2e_gold.npz]
+        the file of a test run. Without --glwx the gated ranking itself is the result (no listwise step at all).
+        Reference for the train-product share of the top-10: prior + lwx when --lwx is given, else the prior ranking.
+        Val 12-19 (large BE, ceL, W .75): gate only .8110 raw; share held at the prior's .4067: .8065, at prior + lwx's
+        .3996: .8095; reference prior + lwx .7925.
 
 --match_share 1 (both steps): a constant is added to the products that appear in train so that their share is the same
 as without the new CE (gate: share of the top-20; eval: share of the top-10 of prior + lwx). Label-free. Reason as in
@@ -48,7 +54,7 @@ def share_const(score, kn, k, target):
 
 
 p = argparse.ArgumentParser()
-p.add_argument('cmd', choices=['gate', 'eval'])
+p.add_argument('cmd', choices=['gate', 'eval', 'final'])
 p.add_argument('--dump', required=True, help='era_rerank.py --dump of the ranking after the date step (50 candidates)')
 p.add_argument('--ce', nargs='*', default=[], help='gate: cross_rerank.py scores of the new CE on the 50 candidates of the dump; '
                'several files = several CEs, the mean of their z50 scores is used (equal weights)')
@@ -99,6 +105,50 @@ if args.cmd == 'gate':
         g = D['gold']; T = np.take_along_axis(C, np.argsort(-G, 1, kind='stable'), 1)
         print(f'CE_GATE_VAL (dump gold) R@10 {np.mean((T[:, :10] == g[:, None]).any(1)):.4f} gold in top-20 {np.mean((T[:, :20] == g[:, None]).any(1)):.4f}')
     print(f'CE_GATE wrote {args.out}')
+    raise SystemExit(0)
+
+if args.cmd == 'final':
+    assert args.gated and args.out
+    _, (C0, P0, k0) = ranked(D); P0 = P0.astype(np.float64); k0 = k0.astype(bool)
+    Gd = np.load(args.gated); assert (Gd['qidx'] == D['qidx']).all()
+    _, (C1, P1, k1) = ranked(Gd); P1 = P1.astype(np.float64); k1 = k1.astype(bool)
+    assert (np.sort(C1, 1) == np.sort(C0, 1)).all(), '--gated was not made from --dump'
+    gold = np.load(args.gold)['gold'] if args.gold else None
+    t10 = lambda Ck, knk, sc: [np.take_along_axis(a, np.argsort(-sc, 1, kind='stable')[:, :10], 1) for a in (Ck, knk)]
+    wl = args.w_lw[0]
+    if args.lwx:        # reference = prior + lwx on the original top-20
+        S0 = np.load(args.lwx); K = S0['cands'].shape[1]
+        assert (C0[:, :K] == S0['cands']).all(), '--lwx was not made from --dump'
+        T0, kk0 = t10(C0[:, :K], k0[:, :K], P0[:, :K] + wl * z(S0['listwise'].astype(np.float64))); rname = f'prior + {wl} lwx'
+    else:               # reference = the ranking before the new CE
+        T0, kk0 = t10(C0, k0, P0); rname = 'prior (no lwx)'
+    if args.glwx:
+        S1 = np.load(args.glwx); K = S1['cands'].shape[1]
+        assert (C1[:, :K] == S1['cands']).all(), '--glwx was not made from --gated'
+        Cf, kf, F = C1[:, :K], k1[:, :K], P1[:, :K] + wl * z(S1['listwise'].astype(np.float64)); fname = f'gate + {wl} lwx on its top-20'
+    else:
+        Cf, kf, F = C1, k1, P1; fname = 'gate only (no lwx)'
+    c = share_const(F, kf, 10, kk0.mean()) if args.match_share else 0.0
+    T1, kk1 = t10(Cf, kf, F + c * kf)
+    rec = lambda T: '' if gold is None else f' | R@1 {(T[:, 0] == gold).mean():.4f} R@10 {(T == gold[:, None]).any(1).mean():.4f}'
+    print(f'CE_GATE_FINAL reference {rname}: train products in the top-10 {kk0.mean():.4f} (top-1 {kk0[:, 0].mean():.4f}){rec(T0)}')
+    Tr, kr = t10(Cf, kf, F)
+    print(f'CE_GATE_FINAL {fname}, raw: train products in the top-10 {kr.mean():.4f} (top-1 {kr[:, 0].mean():.4f}){rec(Tr)}')
+    print(f'CE_GATE_FINAL {fname}, written ({"share held, " + format(c, "+.4f") + " to train products" if args.match_share else "raw"}): '
+          f'train products in the top-10 {kk1.mean():.4f} (top-1 {kk1[:, 0].mean():.4f}){rec(T1)} | items shared with the reference top-10 '
+          f'{np.mean([len(set(a.tolist()) & set(b.tolist())) for a, b in zip(T0, T1)]):.2f}, same top-1 {(T0[:, 0] == T1[:, 0]).mean():.3f}')
+    from common import load_all
+    cat, _, test = load_all()
+    ids = [x['item_id'] for x in cat]
+    assert all(str(s) == 'test' for s in D['split']), 'the dump is not of a query file'
+    with open(args.out, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['query_id'] + [f'item_id_{k}' for k in range(1, 11)])
+        for qi, row in zip(D['qidx'], T1):
+            assert len(set(row.tolist())) == 10
+            w.writerow([test[qi]['query_id']] + [ids[k] for k in row])
+    print(f'CE_GATE wrote {args.out} ({len(D["qidx"])} queries)')
+    print('CE_GATE DONE')
     raise SystemExit(0)
 
 assert args.lwx and args.gated and args.glwx

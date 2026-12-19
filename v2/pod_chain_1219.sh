@@ -4,6 +4,7 @@
 #   CHAIN=B bash pod_chain_1219.sh   large CE before lwx on the existing arm mbL ; large MS MARCO-start BE at 512 (arm mbmL5) ;
 #                                    the two 512 BEs as one through the whole pipeline + large CE ; arm mbL re-encoded at 512
 #   CHAIN=C bash pod_chain_1219.sh   large CE trained from the raw MLM checkpoint (ceLr) -> before lwx on arm mbL
+#   CHAIN=T                          the whole pipeline at candidate width 100 on the arm of /workspace/best_arm (default mbL5)
 #   CHAIN=A2 / CHAIN=C2              inference-only extras after A / C: review-order averaging of the large CE, 512-trained BE
 #                                    at 256, both large CEs + their pair on the best arm (file /workspace/best_arm, default mbL5)
 # log /workspace/logs/chain_<X>.log (one line per step; each step has its own log) ; last line "CHAIN <X> DONE".
@@ -48,6 +49,9 @@ case $CHAIN in
   A2) # review-order averaging of the large CE on the 512 arm, then the 512-trained BE reading 256 tokens at inference
      step gate_mbL5_ceL_tta ARM=mbL5 CE=$CEL TTA=1 GATE_NAME=tta bash pod_gate.sh
      step be_xlen_mbL5i256 ARM=mbL5 DLEN=256 bash pod_be_xlen.sh ;;
+  T) # the whole pipeline at candidate width 100 (cross-encoders read the stage-1 top-100 instead of the 50 after the cut)
+     BEST=$(cat $W/best_arm 2> /dev/null || echo mbL5)
+     step top100_$BEST ARM=$BEST CE=$CEL bash pod_top100.sh ;;
   C2) # both large CEs (MS MARCO start, raw MLM start) and their equal-weight pair on the SAME candidates of the best BE arm
      BEST=$(cat $W/best_arm 2> /dev/null || echo mbL5)
      step gate_${BEST}_pair ARM=$BEST CE=$CEL CE2=ceLr:answerdotai/ModernBERT-large TTA=${TTA:-0} TTA2=${TTA:-0} GATE_NAME=pair bash pod_gate.sh ;;
