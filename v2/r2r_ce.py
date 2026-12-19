@@ -60,6 +60,9 @@ p.add_argument('--dump', default='', help='npz with cands (n, K) and known (n, K
 p.add_argument('--out', default='')
 p.add_argument('--modes', default='full,sub')
 p.add_argument('--sub_k', type=int, default=4)
+p.add_argument('--self_split', type=int, default=0, help="1 (val queries only): also score every query's own 3 + 2 split with the "
+               "same query parts as the 'sub' shape (self_k): the score its product would get if it were a train product that holds "
+               "the other reviews. Labelled check of the seen side; never mixed into the candidate scores")
 p.add_argument('--topn', type=int, default=0, help='score only train products among the --topn best columns by the dump\'s score (0 = all)')
 p.add_argument('--rows', default='', help='optional npy of row numbers: score only these queries')
 p.add_argument('--max_tokens', type=int, default=60000, help='padded tokens per scoring batch')
@@ -204,7 +207,7 @@ if args.mode == 'score':
     for mode in args.modes.split(','):
         t0 = time.time(); S = np.full(C.shape, np.nan, np.float32)
         reps = 1 if mode == 'full' else args.sub_k
-        acc = np.zeros(len(rows), np.float64)
+        acc = np.zeros(len(rows), np.float64); per_k = np.zeros((len(rows), reps), np.float64)
         for k in range(reps):
             for s in range(0, len(rows), CH):
                 seqs = []
@@ -217,13 +220,26 @@ if args.mode == 'score':
                         cb = np.random.default_rng([13, int(b), k]).permutation(5)[:5 - a]
                         seqs.append(build([qb[i][x] for x in qa], [tb[b][x] for x in cb]))
                 with torch.no_grad():
-                    acc[s:s + CH] += encode(model, seqs, max_tokens=args.max_tokens).double().cpu().numpy()
+                    per_k[s:s + CH, k] = encode(model, seqs, max_tokens=args.max_tokens).double().cpu().numpy()
+                acc[s:s + CH] += per_k[s:s + CH, k]
                 if s == 0 and k == 0:
                     el = time.time() - t0
                     say(f'R2R score {mode}: first {min(CH, len(rows))} pairs in {el:.0f} s -> about '
                         f'{el * reps * len(rows) / min(CH, len(rows)) / 60:.1f} min for this mode')
         S[rows, cols] = (acc / reps).astype(np.float32)
         out[mode] = S
+        if mode == 'sub':
+            SK = np.full(C.shape + (reps,), np.nan, np.float32); SK[rows, cols] = per_k.astype(np.float32); out['sub_k'] = SK
+            if args.self_split:                   # the query's own bag: the same query part vs its remaining reviews
+                seqs = []
+                for i in range(len(C)):
+                    for k in range(reps):
+                        a = 3 if k % 2 == 0 else 2
+                        perm = np.random.default_rng([11, int(i), k]).permutation(5)
+                        seqs.append(build([qb[i][x] for x in perm[:a]], [qb[i][x] for x in perm[a:]]))
+                with torch.no_grad():
+                    out['self_k'] = encode(model, seqs, max_tokens=args.max_tokens).cpu().numpy().reshape(len(C), reps).astype(np.float32)
+                say(f"R2R_SCORE self split: own 3 + 2 parts of {len(C)} queries, mean {out['self_k'].mean():.3f} (wrong pairs above: mean {np.nanmean(S):.3f})")
         say(f'R2R_SCORE {mode}: {len(rows)} pairs x {reps} in {time.time() - t0:.0f} s ({len(rows) * reps / (time.time() - t0):.0f} seq/s) | '
             f'score mean {np.nanmean(S):.3f} sd {np.nanstd(S):.3f} | best minus median inside a query: mean '
             f'{float(np.mean([np.nanmax(r) - np.nanmedian(r) for r in S[np.isfinite(S).any(1)]])):.3f}')

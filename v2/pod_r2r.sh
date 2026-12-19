@@ -67,7 +67,7 @@ for ST in $STAGES; do
       ;;
     val)
       OUTF=$VB/r2r_$TAG.npz
-      [ -f $OUTF ] || QUERIES=$Q python r2r_ce.py score $ARCH --dump $VB/gate_$GATE.npz --out $OUTF --modes full,sub --sub_k $SUB_K 2>&1 \
+      [ -f $OUTF ] || QUERIES=$Q python r2r_ce.py score $ARCH --dump $VB/gate_$GATE.npz --out $OUTF --modes full,sub --sub_k $SUB_K --self_split 1 2>&1 \
         | grep --line-buffered -E "$PAT" | cut -c1-400
       [ -f $OUTF ] || fail "val scores"; push $OUTF ;;
     proxy)
