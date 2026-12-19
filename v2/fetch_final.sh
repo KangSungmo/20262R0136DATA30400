@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Trained weights of the FINAL system (Kaggle public 0.88306) -> v2_outputs/, from the GitHub release of this repository.
+# Trained weights of the FINAL system (Kaggle public 0.89596) -> v2_outputs/, from the GitHub release of this repository.
 # One line per file in params/final_weights.sha256:  <sha256>  <release asset>  <path under v2_outputs/>
 #   bash v2/fetch_final.sh               download what is missing, sha256-check every file
 #   VERIFY_ONLY=1 bash v2/fetch_final.sh  only check the files that are already there
