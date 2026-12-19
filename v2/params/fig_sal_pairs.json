@@ -1,0 +1,222 @@
+[
+{
+"kind": "hit",
+"row": 606,
+"qidx": 606,
+"query_id": "TR06131",
+"gold": 24396,
+"top": 24396,
+"gold_rank": 0,
+"score_gold": 4.71875,
+"score_top": 4.71875
+},
+{
+"kind": "hit",
+"row": 835,
+"qidx": 835,
+"query_id": "TR08425",
+"gold": 49651,
+"top": 49651,
+"gold_rank": 0,
+"score_gold": 1.1328125,
+"score_top": 1.1328125
+},
+{
+"kind": "hit",
+"row": 1435,
+"qidx": 1435,
+"query_id": "TR14322",
+"gold": 28924,
+"top": 28924,
+"gold_rank": 0,
+"score_gold": 3.125,
+"score_top": 3.125
+},
+{
+"kind": "hit",
+"row": 30,
+"qidx": 30,
+"query_id": "TR00393",
+"gold": 15718,
+"top": 15718,
+"gold_rank": 0,
+"score_gold": 3.5625,
+"score_top": 3.5625
+},
+{
+"kind": "hit",
+"row": 1830,
+"qidx": 1830,
+"query_id": "TR18231",
+"gold": 44201,
+"top": 44201,
+"gold_rank": 0,
+"score_gold": 2.125,
+"score_top": 2.125
+},
+{
+"kind": "hit",
+"row": 864,
+"qidx": 864,
+"query_id": "TR08689",
+"gold": 9621,
+"top": 9621,
+"gold_rank": 0,
+"score_gold": 6.71875,
+"score_top": 6.71875
+},
+{
+"kind": "hit",
+"row": 355,
+"qidx": 355,
+"query_id": "TR03684",
+"gold": 39561,
+"top": 39561,
+"gold_rank": 0,
+"score_gold": 1.3828125,
+"score_top": 1.3828125
+},
+{
+"kind": "hit",
+"row": 1237,
+"qidx": 1237,
+"query_id": "TR12546",
+"gold": 48076,
+"top": 48076,
+"gold_rank": 0,
+"score_gold": 11.375,
+"score_top": 11.375
+},
+{
+"kind": "hit",
+"row": 1717,
+"qidx": 1717,
+"query_id": "TR17006",
+"gold": 37751,
+"top": 37751,
+"gold_rank": 0,
+"score_gold": 5.3125,
+"score_top": 5.3125
+},
+{
+"kind": "hit",
+"row": 471,
+"qidx": 471,
+"query_id": "TR04879",
+"gold": 5154,
+"top": 5154,
+"gold_rank": 0,
+"score_gold": 4.46875,
+"score_top": 4.46875
+},
+{
+"kind": "miss",
+"row": 980,
+"qidx": 980,
+"query_id": "TR10021",
+"gold": 33328,
+"top": 31344,
+"gold_rank": 1,
+"score_gold": 0.490234375,
+"score_top": 1.6171875
+},
+{
+"kind": "miss",
+"row": 1428,
+"qidx": 1428,
+"query_id": "TR14272",
+"gold": 27888,
+"top": 8589,
+"gold_rank": 1,
+"score_gold": -0.6328125,
+"score_top": -0.34765625
+},
+{
+"kind": "miss",
+"row": 1320,
+"qidx": 1320,
+"query_id": "TR13233",
+"gold": 40068,
+"top": 1010,
+"gold_rank": 4,
+"score_gold": 4.03125,
+"score_top": 5.1875
+},
+{
+"kind": "miss",
+"row": 1017,
+"qidx": 1017,
+"query_id": "TR10368",
+"gold": 22863,
+"top": 11985,
+"gold_rank": 1,
+"score_gold": 4.0625,
+"score_top": 5.5625
+},
+{
+"kind": "miss",
+"row": 1774,
+"qidx": 1774,
+"query_id": "TR17692",
+"gold": 32535,
+"top": 6135,
+"gold_rank": 3,
+"score_gold": -1.7265625,
+"score_top": -1.09375
+},
+{
+"kind": "miss",
+"row": 87,
+"qidx": 87,
+"query_id": "TR00932",
+"gold": 42838,
+"top": 49920,
+"gold_rank": 1,
+"score_gold": 1.9765625,
+"score_top": 2.140625
+},
+{
+"kind": "miss",
+"row": 623,
+"qidx": 623,
+"query_id": "TR06340",
+"gold": 2040,
+"top": 8257,
+"gold_rank": 2,
+"score_gold": 0.3984375,
+"score_top": 0.6640625
+},
+{
+"kind": "miss",
+"row": 291,
+"qidx": 291,
+"query_id": "TR02985",
+"gold": 27653,
+"top": 35519,
+"gold_rank": 1,
+"score_gold": 2.5,
+"score_top": 2.875
+},
+{
+"kind": "miss",
+"row": 1400,
+"qidx": 1400,
+"query_id": "TR14043",
+"gold": 31678,
+"top": 28200,
+"gold_rank": 1,
+"score_gold": 3.140625,
+"score_top": 6.78125
+},
+{
+"kind": "miss",
+"row": 1674,
+"qidx": 1674,
+"query_id": "TR16634",
+"gold": 6216,
+"top": 45954,
+"gold_rank": 1,
+"score_gold": 1.171875,
+"score_top": 2.96875
+}
+]
