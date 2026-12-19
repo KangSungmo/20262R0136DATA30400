@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Trained weights of the FINAL system (Kaggle public 0.89958) -> v2_outputs/, from the GitHub release of this repository.
+# Trained weights of the FINAL system (Kaggle public 0.90341) -> v2_outputs/, from the GitHub release of this repository.
 # One line per file in params/final_weights.sha256:  <sha256>  <release asset>  <path under v2_outputs/>
 #   bash v2/fetch_final.sh               download what is missing, sha256-check every file
 #   VERIFY_ONLY=1 bash v2/fetch_final.sh  only check the files that are already there
 # Env: TAG (release tag, default v1.0), WEIGHTS_BASE (any static host with the same file names), OUT_DIR (default <repo>/v2_outputs),
 #      MANIFEST (default params/final_weights.sha256).
-# About 7.5 GB. The fusion parameters (params/*.json) are copied next to the weights. Last line: FETCH_FINAL DONE.
+# About 9.1 GB. The fusion parameters (params/*.json) are copied next to the weights. Last line: FETCH_FINAL DONE.
 set -euo pipefail
 cd "$(dirname "$0")"
 O=${OUT_DIR:-$(mkdir -p ../v2_outputs && cd ../v2_outputs && pwd)}; mkdir -p "$O"

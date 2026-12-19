@@ -55,13 +55,14 @@
 #            -> submission_<ARM>_<gate name>_<tag>_w<W>_time<TIME_W>_matched.csv / _raw.csv
 #   stage seenrank (after time, STAGES="time seenrank" or at the end of a full run): products WITH train reviews are
 #            re-ordered inside the positions they hold; products without train reviews do not move.
-#            META_LAM=<lam>  review-metadata match (meta_match.py, CPU).  META_FEATS=plus META_LAM=1.5 (ten features,
-#                          weights params/meta_match_w_plus.json) = THE SUBMITTED FILE (Kaggle public 0.89958)
-#                          -> submission_<ARM>_<gate name>_<tag>_w<W>_time<TIME_W>_metaplus<META_LAM>_matched.csv
-#                          META_FEATS=base (default) META_LAM=1.0 (six features, params/meta_match_w.json) = the earlier
-#                          file (0.89596) -> ..._time<TIME_W>_meta<META_LAM>_matched.csv
-#            R2R="tag:backbone:rev_len" [R2R_W 1.0, R2R_DEPTH 20]  review<->review cross-encoder (r2r_ce.py score on the
-#                          GPU, r2r_apply.py): experiment, not part of the submitted file; can be combined with META_LAM
+#            THE SUBMITTED FILE (Kaggle public 0.90341) = both terms:
+#              META_FEATS=plus META_LAM=1.5 R2R="r2rL:answerdotai/ModernBERT-large:192" R2R_W=0.75 R2R_DEPTH=50
+#              -> submission_<ARM>_<gate name>_<tag>_w<W>_time<TIME_W>_r2r0.75d50_metaplus1.5_matched.csv
+#            META_LAM=<lam>  review-metadata match (meta_match.py, CPU).  META_FEATS=plus (ten features, weights
+#                          params/meta_match_w_plus.json) or base (default; six features, params/meta_match_w.json).
+#                          Without R2R: plus + 1.5 -> ..._metaplus1.5_matched.csv (0.89958), base + 1.0 -> ..._meta1.0_matched.csv (0.89596)
+#            R2R="tag:backbone:rev_len" [R2R_W 1.0, R2R_DEPTH 20]  review<->review cross-encoder (weights r2r_<tag>/weights.pt;
+#                          r2r_ce.py score on the GPU unless pred_test_<ARM>/r2r_<tag>_full.npz is already there; r2r_apply.py)
 # log /workspace/logs/test_large_<ARM>.log ; result lines TEST_LARGE_RESULT ... ; last line "TEST_LARGE DONE".
 set -uo pipefail
 export PYTHONUNBUFFERED=1
@@ -436,9 +437,11 @@ if has seenrank && [ -n "${LW_LARGE:-}" ] && [ "$ROLE" = main ]; then
   RF=""
   if [ -n "${R2R:-}" ]; then
     IFS=: read RT RB RRV <<< "$R2R"; RRV=${RRV:-192}; RF=$P/r2r_${RT}_full.npz
-    [ -f $O/r2r_$RT/weights.pt ] || python pod_io.py pull r2r_$RT/weights.pt || fail "weights of the review<->review CE $RT"
-    [ -f $RF ] || QUERIES=$Q python r2r_ce.py score --tag $RT --backbone $RB --rev_len $RRV --dump $P/$GN.npz --out $RF --modes full 2>&1 \
-      | grep --line-buffered -E "^R2R|Error|Traceback|out of memory|assert" | cut -c1-400
+    if [ ! -f $RF ]; then
+      [ -f $O/r2r_$RT/weights.pt ] || python pod_io.py pull r2r_$RT/weights.pt || fail "weights of the review<->review CE $RT"
+      QUERIES=$Q python r2r_ce.py score --tag $RT --backbone $RB --rev_len $RRV --dump $P/$GN.npz --out $RF --modes full 2>&1 \
+        | grep --line-buffered -E "^R2R|Error|Traceback|out of memory|assert" | cut -c1-400
+    else echo "review<->review scores: $RF is there, not scored again"; fi
     [ -f $RF ] || fail "review<->review scores ($RF)"
     push $RF
   fi
