@@ -8,7 +8,7 @@ Two changes on top of phase 2. The result is the submitted system. Kaggle public
    reviews can be compared with the product's own train reviews: first on what is attached to a review (dates, helpful
    votes, rating, verified flag, length), then on the review text itself.
 
-| Row of Table 1 | Validation R@10 | Kaggle public | Pipeline stage (REPRODUCE.md F0) | Code (in [`v2/`](../v2)) |
+| Row of the results table | Validation R@10 | Kaggle public | Pipeline stage (REPRODUCE.md F0) | Code (in [`v2/`](../v2)) |
 |---|---|---|---|---|
 | Two large BEs + large CE, no listwise step | 0.8210 | 0.87662 | 1-5 | `dense_train.py`, `be_concat.py`, `ce_gate.py`, `cross_rerank.py` |
 | + Restore the share of seen items | 0.8160 | 0.87793 | 7 | `ce_gate.py final` |

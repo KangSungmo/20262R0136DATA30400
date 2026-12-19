@@ -1,9 +1,12 @@
 # Reproducing the submission
 
 Task: for each query (5 reviews of one product) rank the 50,000 catalog products; metric Recall@10.
-All code is in `v2/`. The repository is laid out by the three experiment phases of the report (Table 1):
+**Shortest way: one script per case, see the top of [README.md](README.md)** (`reproduce_check.sh`, `reproduce_inference.sh`,
+`reproduce_train.sh`). This file gives every command behind them.
+
+All code is in `v2/`. The repository is laid out by the three experiment phases of the report (its results table):
 `phase1_baselines/`, `phase2_finetuned_rerank/`, `phase3_scaleup_seen/`. Each phase folder has a README that names the
-rows of Table 1, the scripts of `v2/` and the commands of that phase. The notebooks in `phase2_finetuned_rerank/` are the
+rows of that table, the scripts of `v2/` and the commands of that phase. The notebooks in `phase2_finetuned_rerank/` are the
 earlier ColBERT experiments; four of them (`base_ce_notebooks/`) trained the base cross-encoder checkpoint the final
 system still uses (section 4).
 

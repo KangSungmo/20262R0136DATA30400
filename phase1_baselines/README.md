@@ -2,9 +2,9 @@
 
 Nothing is trained in this phase. It answers one question: how far does word overlap between the five reviews and the
 product text go, and how much does one label-free correction across queries add? These are the first two rows of
-Table 1 of the report (module A of its figure).
+the results table of the report (module A of its figure).
 
-| Row of Table 1 | Validation R@10 | Kaggle public | Code |
+| Row of the results table | Validation R@10 | Kaggle public | Code |
 |---|---|---|---|
 | BM25 on all five reviews | 0.3615 | 0.376 | [`v2/bm25_retrieve.py`](../v2/bm25_retrieve.py) |
 | + inverted softmax across queries | 0.507 | 0.527 | `inv_softmax` in [`v2/fuse.py`](../v2/fuse.py) |
