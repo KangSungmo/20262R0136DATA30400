@@ -5,7 +5,7 @@ candidates, a fine-tuned cross-encoder (CE) re-ranks them, and what a review car
 the train reviews of a product) is added to the score. Kaggle public 0.527 -> 0.84751 (+32.0 pt). In
 [REPRODUCE.md](../REPRODUCE.md) this is the "base pipeline" of sections 0-6.
 
-| Row of Table 1 | Validation R@10 | Kaggle public | Code (in [`v2/`](../v2)) |
+| Row of the results table | Validation R@10 | Kaggle public | Code (in [`v2/`](../v2)) |
 |---|---|---|---|
 | + Dense retrieval (80% base BE, 20% BM25) | 0.6710 | 0.700 | `dense_train.py`, `dense_encode.py`, `fuse.py` |
 | + Fine-tuned CE with ranking loss, linear fusion | 0.7310 | 0.7828 | training: `base_ce_notebooks/`; scoring: `cross_rerank.py`; fusion: `fuse.py` |

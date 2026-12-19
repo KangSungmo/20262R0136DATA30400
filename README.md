@@ -2,6 +2,38 @@
 
 Given five reviews of an unknown product, rank the 50,000 catalog products (Recall@10).
 
+## 🚀 How to reproduce
+
+Pick the row that fits. Each one is **one script**, run from the repository root after `git clone`. ✅ and 🏋️ install the
+requirements and download what they need by themselves.
+
+| | You want | Run this | Needs | Time |
+|---|---|---|---|---|
+| ⚡ | **Quick check, no GPU**: the code gives the submitted file byte for byte | `bash reproduce_check.sh` | a CPU and `pip install -r requirements.txt` | 2 min |
+| ✅ | **Inference only**: released weights -> submission file | `bash reproduce_inference.sh` | one 80 GB GPU (NVIDIA H100), internet | about 3 h |
+| 🏋️ | **Training included**: train the models, then the same inference | `nohup bash reproduce_train.sh > train.log 2>&1 &` | one 80 GB GPU (NVIDIA H100), internet | about 10 h |
+
+* **Result** of ✅ and 🏋️:
+  `v2_outputs/submission_x_mbL5_mbmL5_gate_ceLrtta_w1.0_lwLn_w1.0_time0.30_r2r0.75d50_metaplus1.5_matched.csv`
+  (the submitted file scored 0.90341 on the public leaderboard). The last line of the script is `REPRODUCE_INFERENCE DONE`
+  / `REPRODUCE_TRAIN DONE`.
+* ✅ downloads the 16 weight files (9.1 GB, GitHub release `v1.0`), checks their sha256, runs the ten stages and compares
+  its result with the submitted file. A new GPU run is not bit-exact (bfloat16 arithmetic), so a few borderline products
+  can differ; ⚡ is the exact check and needs no GPU.
+* 🏋️ trains the two large bi-encoders, the large cross-encoder, the large listwise reranker and the review-to-review
+  cross-encoder from their public start checkpoints, then runs ✅ with these weights. One model is not retrained and comes
+  from the release: the base cross-encoder `epoch_02` (made by the notebooks in
+  [phase2_finetuned_rerank/base_ce_notebooks/](phase2_finetuned_rerank/base_ce_notebooks)). A stopped run continues where it
+  was; `DRY_RUN=1 bash reproduce_train.sh` prints every command without running it. Retrained weights differ slightly
+  from the released ones (GPU arithmetic), so the result is close to the submitted file, not identical.
+* **Another query file** (format of `test_queries.json`): `QUERIES_FILE=/abs/path/queries.json bash reproduce_inference.sh`
+* **How these scripts were checked.** Our GPU runs used the commands that ✅ and 🏋️ call (REPRODUCE.md sections F3 and F4).
+  The three scripts were added afterwards and tested without a GPU: ⚡ end to end; ✅ on the released weights with the stored
+  scores of the GPU stages (it ends with the submitted file, byte for byte); 🏋️ as a dry run with every option checked
+  against the training scripts and the logs of our runs, plus its CPU parts (steps 0 and 1, and the candidate lists of
+  step 4, which come out identical to those of our run). The GPU steps were not run again through the wrappers.
+* Every single command, the files and the validation numbers: [REPRODUCE.md](REPRODUCE.md).
+
 Submitted system (`v2/`, Kaggle public 0.90341):
 
 ```
@@ -28,8 +60,8 @@ Submitted system (`v2/`, Kaggle public 0.90341):
 
 ## Repository layout: the three experiment phases of the report
 
-The report (Table 1) tells the work in three experiment phases. Each phase has a folder with a README: what the phase
-adds, its rows of Table 1, the scripts it uses and the commands to run it. ("Stage" in this repository always means one of
+The results table of the report (Recall@10 by configuration) tells the work in three experiment phases. Each phase has a
+folder with a README: what the phase adds, its rows of that table, the scripts it uses and the commands to run it. ("Stage" in this repository always means one of
 the ten steps of the submitted pipeline, REPRODUCE.md section F0.)
 
 | Folder | Experiment phase of the report | Kaggle public at the end of the phase |
